@@ -135,13 +135,23 @@ function applyChoice(c) {
   }
 }
 
+/** Pick a workflow for THIS dialog only; never rewrites the global default. */
+function pickLocalChoice(preferClone = false) {
+  const clone = choices.value.find(c => c.isVoiceClone);
+  const design = choices.value.find(c => !c.isVoiceClone);
+  return (preferClone ? clone || design : design || clone) || choices.value[0] || null;
+}
+
 async function loadChoices() {
   loadingChoices.value = true;
   try {
     const r = await api.listAudioChoices();
     choices.value = r?.choices || [];
-    choiceId.value = r?.defaultId || choices.value[0]?.id || '';
-    applyChoice(active.value);
+    // 已有参考音频与逐字稿时用克隆，否则默认音色设计（不受全局默认误选克隆影响）
+    const hasRefs = Boolean(props.initialRefAudio && props.initialRefText);
+    const picked = pickLocalChoice(hasRefs);
+    choiceId.value = picked?.id || '';
+    applyChoice(picked);
   } catch (e) { ElMessage.error(e.response?.data?.error || '读取音频服务失败'); }
   finally { loadingChoices.value = false; }
 }
@@ -162,12 +172,15 @@ watch(() => props.modelValue, open => {
 
 function onChoice() {
   applyChoice(active.value);
-  api.syncAudioChoice(choiceId.value).catch(() => {});
 }
 
 function clearRefAudio() {
   refAudio.value = '';
   refAudioName.value = '';
+  if (isVoiceClone.value && !refText.value.trim()) {
+    const c = pickLocalChoice(false);
+    if (c) { choiceId.value = c.id; applyChoice(c); }
+  }
 }
 
 async function onRefFile(file) {
@@ -184,6 +197,11 @@ async function onRefFile(file) {
     const r = await api.uploadMedia(raw.name, base64, 'audio', props.projectId || undefined);
     refAudio.value = r?.path || r?.file || '';
     refAudioName.value = raw.name;
+    // 上传参考音频后自动切到克隆工作流，但只影响本次弹窗
+    if (!isVoiceClone.value) {
+      const c = pickLocalChoice(true);
+      if (c?.isVoiceClone) { choiceId.value = c.id; applyChoice(c); }
+    }
     ElMessage.success('参考音频已上传');
   } catch (e) {
     ElMessage.error(e.response?.data?.error || '上传参考音频失败');

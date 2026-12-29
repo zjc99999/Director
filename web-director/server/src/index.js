@@ -401,7 +401,9 @@ app.post('/api/assets/:id/generate-audio', async (req, reply) => {
     params: {
       text, voicePrompt: text, instruct,
       workflowValues: wv,
-      audioProviderId: choiceId || ps.listAudioChoices().defaultId,
+      audioProviderId: choiceId,
+      refAudio: String(body.refAudio || a.attrs?.ref_audio || a.extra?.ref_audio || '').trim(),
+      refText: String(body.refText || a.attrs?.ref_text || a.extra?.ref_text || '').trim(),
       name: String(body.name || '').trim(),
       characterId: body.characterId || (a.type === 'character' ? a.id : ''),
       jobId: body.jobId || '',

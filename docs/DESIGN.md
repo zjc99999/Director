@@ -260,7 +260,7 @@ flowchart LR
 
 - **锁定（锁定定妆）**：`dm_assets.locked=1` 表示定稿；单资产/批量出图、提示词更新、删除等在服务端或前端受锁定保护（任务层面在 `asset_image` 校验，未带 `force` 直接拒绝）。
 - **版本恢复**：资产图像历史/设定历史、镜头设定/提示词历史、项目封面历史均保留快照，可通过恢复接口回退到某个版本。
-- **音色绑定**：角色资产可保存音色说明并关联音频资产（`extra.voiceOf`），合成镜头对白时自动取绑定角色的音色说明；音频资产可保存参考音频与逐字稿（`extra.voicePath` / `extra.voicePrompt`，或 `attrs.ref_audio` / `attrs.ref_text`），选择内置 Qwen3-TTS 音色克隆工作流（`Qwen3VoiceClone` + `LoadAudio`，本地 `Qwen3-TTS-12Hz-0.6B-Base`）时由 `comfyGenerateAudio` 上传参考音频并单独绑定 `ref_text`，与朗读文本 `text` 分离；音频库可同步平台已配置音色列表（`POST /api/platform/audio-choices/sync`，含 `isVoiceClone` 标记）。
+- **音色绑定**：角色资产可保存音色说明并关联音频资产（`extra.voiceOf`），合成镜头对白时自动取绑定角色的音色说明；音频资产可保存参考音频与逐字稿（`extra.voicePath` / `extra.voicePrompt`，或 `attrs.ref_audio` / `attrs.ref_text`）。`platform-settings.js:pickAudioChoiceId` 按「显式选择 > 有参考素材用克隆 > 无参考素材用音色设计 > 全局默认」解析音频工作流；内置 Qwen3-TTS 音色克隆工作流（`Qwen3VoiceClone` + `LoadAudio`，本地 `Qwen3-TTS-12Hz-0.6B-Base`）由 `comfyGenerateAudio` 上传参考音频并单独绑定 `ref_text`，与朗读文本 `text` 分离；弹窗的下拉选择不再回写全局默认。音频库可同步平台已配置音色列表（`POST /api/platform/audio-choices/sync`，含 `isVoiceClone` 标记）。
 - **对象引用**：镜头视频与媒体访问统一走安全路径解析，返回 `/api/media/...` 或 `/api/media/file?path=…&project_id=…`，服务端校验根目录归属。
 
 ## 8. 前端设计

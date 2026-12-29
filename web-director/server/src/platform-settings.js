@@ -538,6 +538,29 @@ export function listAudioChoices() {
   return { choices, defaultId: sec.defaultId || choices[0]?.id || '', providers, workflows };
 }
 
+/**
+ * Pure audio-choice selection: clone workflow when a reference audio + verbatim
+ * transcript are available, otherwise the voice-design workflow. An explicit
+ * choice (from the generation dialog) always wins. Never pick a clone workflow
+ * without reference material just because it happens to be the global default.
+ */
+export function pickAudioChoiceId(choices = [], opts = {}) {
+  if (!choices.length) return '';
+  const explicit = String(opts.explicitChoiceId || '').trim();
+  if (explicit && choices.some(c => c.id === explicit)) return explicit;
+  const cloneReady = Boolean(String(opts.refAudio || '').trim() && String(opts.refText || '').trim());
+  const clone = choices.find(c => c.isVoiceClone);
+  const design = choices.find(c => !c.isVoiceClone);
+  if (cloneReady && clone) return clone.id;
+  if (!cloneReady && design) return design.id;
+  return String(opts.defaultId || '').trim() || choices[0].id || '';
+}
+
+export function resolveAudioChoiceId(opts = {}) {
+  const { choices, defaultId } = listAudioChoices();
+  return pickAudioChoiceId(choices, { ...opts, defaultId });
+}
+
 export function syncComfyWorkflowChoice(id, section = 'audio') {
   if (!String(id || '').startsWith('comfywf:')) throw new Error('仅支持 ComfyUI 工作流选择');
   return setDefault(section, id);

@@ -5,7 +5,7 @@ import { all, get, run, now, uid, updateRow, insertRow, parseJson, safeMediaPath
 import { loadStudio, createTask } from './actions.js';
 import { saveAsset } from './asset-manager.js';
 import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities, extractVideoFrame, frameAsDataUrl } from './media.js';
-import { resolveActive, getPlatformSettings, listAudioChoices } from './platform-settings.js';
+import { resolveActive, getPlatformSettings, listAudioChoices, resolveAudioChoiceId } from './platform-settings.js';
 import { ensureBoundaryKeyframe, resolveShotKeyframeTargets, evaluateShotContinuity, normalizeThreshold, normalizeRetries } from './keyframes.js';
 import * as continuity from './continuity.js';
 
@@ -52,7 +52,8 @@ async function synthesizeDialogueAudio(shot, spokenText, voiceNotes, projectId, 
   if (!text || !listAudioChoices().choices.length) return '';
   const refAudio = String(voiceOpts.refAudio || '').trim();
   const refText = String(voiceOpts.refText || '').trim();
-  const choiceId = String(voiceOpts.choiceId || '').trim();
+  const choiceId = String(voiceOpts.choiceId || '').trim()
+    || resolveAudioChoiceId({ refAudio, refText });
   const key = crypto.createHash('sha1').update(`${text}\n${voiceNotes || ''}\n${refAudio}\n${refText}\n${choiceId}`).digest('hex');
   const dir = path.join(resolveMediaRoot(projectId), 'media', 'generated');
   const cached = ['wav', 'flac', 'mp3', 'm4a', 'ogg']
@@ -189,7 +190,8 @@ async function execute(task, params) {
       const refAudio = String(params.refAudio || extra.ref_audio || '').trim();
       const refText = String(params.refText || extra.ref_text || '').trim();
       const generated = await comfyGenerateAudio(text, {
-        instruct, workflowValues: params.workflowValues, choiceId: params.audioProviderId,
+        instruct, workflowValues: params.workflowValues,
+        choiceId: String(params.audioProviderId || '').trim() || resolveAudioChoiceId({ refAudio, refText }),
         negativePrompt: params.negativePrompt, seed: params.seed, projectId: studio.project.id, isCancelled: check,
         refAudio, refText,
       });

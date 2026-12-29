@@ -137,3 +137,36 @@ test('comfyGenerateAudio 通过平台设置导入工作流时暴露参数绑定�
   assert.match(String(cloneNode.inputs.text || ''), /这句是朗读/);
   assert.equal(ps.importVoiceCloneWorkflow().imported, false, '重复导入应幂等');
 });
+
+test('pickAudioChoiceId：有参考音频+逐字稿自动用克隆，无参考素材回退音色设计，显式选择优先', () => {
+  const choices = [
+    { id: 'comfywf:design', name: 'Qwen3-TTS-API', isVoiceClone: false },
+    { id: 'comfywf:clone', name: 'Qwen3-TTS 音色克隆', isVoiceClone: true },
+  ];
+  assert.equal(
+    ps.pickAudioChoiceId(choices, { defaultId: 'comfywf:clone' }),
+    'comfywf:design',
+    '即使克隆是全局默认，无参考素材也应回退音色设计',
+  );
+  assert.equal(
+    ps.pickAudioChoiceId(choices, { defaultId: 'comfywf:design', refAudio: 'generated/ref.flac', refText: '参考逐字稿' }),
+    'comfywf:clone',
+    '具备参考素材时自动选克隆',
+  );
+  assert.equal(
+    ps.pickAudioChoiceId(choices, { refAudio: 'generated/ref.flac' }),
+    'comfywf:design',
+    '仅有音频没有逐字稿时不选克隆',
+  );
+  assert.equal(
+    ps.pickAudioChoiceId(choices, { explicitChoiceId: 'comfywf:design', refAudio: 'generated/ref.flac', refText: '参考逐字稿' }),
+    'comfywf:design',
+    '弹窗显式选择的工作流优先',
+  );
+  assert.equal(ps.pickAudioChoiceId([], { defaultId: 'comfywf:clone' }), '');
+  assert.equal(
+    ps.pickAudioChoiceId([choices[1]], { defaultId: 'comfywf:clone' }),
+    'comfywf:clone',
+    '仅有克隆工作流时沿用默认',
+  );
+});
