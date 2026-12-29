@@ -560,7 +560,7 @@ async function execute(task, params) {
       const frameWarn = result.frameInput
         && ((result.frameInput.firstRequested && !result.frameInput.firstApplied)
           || (result.frameInput.lastRequested && !result.frameInput.lastApplied))
-        ? '；当前 ComfyUI 工作流未暴露首/尾帧参数或注入不完整，已按工作流默认生成' : '';
+        ? `；当前 ComfyUI 工作流未能注入首/尾帧${result.frameInput.skipped?.length ? `（${result.frameInput.skipped.join(', ')}）` : ''}，已按工作流默认生成` : '';
       const tailNote = tailFrame ? '，已抽取尾帧' : (videoAbs ? '，尾帧抽取失败' : '');
       const checkNotes = [];
       if (finalCheck.status === 'pass') checkNotes.push(`边界一致性校验通过（相似度 ${finalCheck.score} ≥ ${threshold}）`);

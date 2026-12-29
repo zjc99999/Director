@@ -43,6 +43,38 @@ function probeDuration(file) {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 }
 
+async function startComfyVideoMock() {
+  const state = { uploads: 0, captured: null };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const body = Buffer.concat(chunks);
+      if (req.method === 'POST' && url.pathname === '/upload/image') {
+        state.uploads++;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ name: `uploaded-${state.uploads}.jpg` }));
+      } else if (req.method === 'POST' && url.pathname === '/prompt') {
+        state.captured = JSON.parse(body.toString('utf8'));
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ prompt_id: 'p1' }));
+      } else if (req.method === 'GET' && url.pathname === '/history/p1') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ p1: { outputs: { '9': { gifs: [{ filename: 'result.mp4', subfolder: '', type: 'output' }] } }, status: { completed: true, status_str: 'success' } } }));
+      } else if (req.method === 'GET' && url.pathname === '/view') {
+        res.end(Buffer.from('mock-comfy-video-bytes'));
+      } else { res.statusCode = 404; res.end('not found'); }
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    state,
+    close: () => new Promise(r => server.close(r)),
+  };
+}
+
 before(async () => {
   for (let i = 0; i < 3; i++) {
     const file = path.join(clipDir, `clip-${i}.mp4`);
@@ -183,6 +215,100 @@ test('ComfyUI 视频：首/尾帧上传并按已暴露参数注入，不覆盖�
     assert.ok(fs.existsSync(path.join(tmp, 'media', out.path)));
   } finally {
     await new Promise(r => server.close(r));
+  }
+});
+
+test('ComfyUI H3（1224 三采工作流）：首/尾帧自动切 fl2va 并写入 h3_data.slots', async () => {
+  const mock = await startComfyVideoMock();
+  try {
+    const realWorkflow = JSON.parse(fs.readFileSync(new URL('../../workflows/minimax-h3-trisample-1224.api.json', import.meta.url), 'utf8'));
+    fs.writeFileSync(path.join(wfDir, 'h3-1224.json'), JSON.stringify(realWorkflow));
+    const active = {
+      provider: { id: 'comfy-local', name: 'ComfyUI 本机', kind: 'comfyui', baseUrl: mock.base },
+      workflow: {
+        id: 'h3-1224', name: 'minimax h3-三采-1224', file: 'h3-1224.json', candidates: [],
+        parameters: [
+          { id: '277:seed:seed_seed', name: 'KSampler_seed', label: 'seed', nodeId: '277', inputKey: 'seed', auto: true, random: true },
+          { id: '277:steps:steps_steps', name: 'KSampler_steps', label: 'steps', nodeId: '277', inputKey: 'steps' },
+          { id: '277:cfg:cfg_cfg', name: 'KSampler_cfg', label: 'cfg', nodeId: '277', inputKey: 'cfg' },
+        ],
+      },
+    };
+    const out = await media.comfyGenerateVideo('分镜测试提示词', {
+      active, projectId: 'prj_test', firstFrame: firstJpg, lastFrame: lastJpg,
+      duration: 2, seed: 1234, shotId: 'shot-42', maxPoll: 2,
+    });
+    assert.equal(mock.state.uploads, 2, '1224 工作流首帧与尾帧应各上传一次');
+    const prompt = mock.state.captured.prompt;
+    const desk = JSON.parse(prompt['507'].inputs.desk_data);
+    assert.equal(desk.segs.clip_0001, '分镜测试提示词');
+    assert.equal(desk.chain.name, 'Director-prj_test', 'desk_data 与 h3_data 的工程名必须一致且非空');
+    assert.equal(desk.chain.clip, 'clip_0001');
+    assert.equal(desk.chain.shot, 'shot-42');
+    const h3 = JSON.parse(prompt['592'].inputs.h3_data);
+    assert.equal(h3.mode, 'fl2va');
+    assert.equal(h3.length, 48, '2 秒 × 24fps = 48 帧');
+    assert.equal(h3.chain.name, 'Director-prj_test');
+    assert.equal(h3.chain.clip, '', '提交时必须清空旧 clip，由 ComfyUI 按工程名 + shot 自登记');
+    assert.equal(h3.chain.shot, 'shot-42');
+    assert.equal(h3.slots.first.file, 'uploaded-1.jpg');
+    assert.equal(h3.slots.last.file, 'uploaded-2.jpg');
+    assert.equal(prompt['277'].inputs.seed, 1234);
+    assert.equal(prompt['277'].inputs.steps, 20);
+    assert.deepEqual(prompt['277'].inputs.sigmas, ['1001', 0]);
+    assert.equal(prompt['1001'].inputs.sigmas, '1, 0.75, 0.5, 0.25, 0');
+    assert.match(prompt['970'].inputs.slots_config, /hybrid_fl2va_ref2va/);
+    assert.equal(out.frameInput.firstApplied, true);
+    assert.equal(out.frameInput.lastApplied, true);
+    assert.deepEqual(out.frameInput.skipped, []);
+    assert.deepEqual(out.frameInput.h3, { mode: 'fl2va', nodes: 1 });
+
+    // 只有首帧时：尾帧槽位必须清空，避免继承模板或上一次的静态尾帧。
+    const onlyFirst = await media.comfyGenerateVideo('只给首帧', {
+      active, projectId: '', firstFrame: firstJpg, duration: 2, seed: 2, shotId: 'shot-43', maxPoll: 2,
+    });
+    assert.equal(mock.state.uploads, 3);
+    const h3OnlyFirst = JSON.parse(mock.state.captured.prompt['592'].inputs.h3_data);
+    assert.equal(h3OnlyFirst.mode, 'fl2va');
+    assert.equal(h3OnlyFirst.slots.first.file, 'uploaded-3.jpg');
+    assert.deepEqual(h3OnlyFirst.slots.last, {});
+    assert.equal(onlyFirst.frameInput.firstApplied, true);
+    assert.equal(onlyFirst.frameInput.lastApplied, false);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('ComfyUI H3：模型无 fl2va 权重时明确跳过首尾帧，不假装已注入', async () => {
+  const mock = await startComfyVideoMock();
+  try {
+    fs.writeFileSync(path.join(wfDir, 'h3-ref2va-only.json'), JSON.stringify({
+      '1': { class_type: 'CSGlideDeskCS', inputs: { desk_data: JSON.stringify({ chain: { clip: 'clip_0001', shot: '' }, segs: {} }) } },
+      '2': { class_type: 'LoadImage', inputs: { image: 'default.png' } },
+      '3': { class_type: 'CSGlideCastCS', inputs: { h3_data: JSON.stringify({ mode: 'ref2va', length: 124, slots: { first: {}, last: {}, images: [{}, {}] }, chain: { shot: '' } }) } },
+      '4': { class_type: 'BanzhangOmniModelLoader', inputs: { slots_config: '[{"kind":"unet","file":"MiniMax-H3\\\\only_ref2va_pruned_int8.safetensors"}]' } },
+      '9': { class_type: 'SaveVideo', inputs: {} },
+    }));
+    const active = {
+      provider: { id: 'comfy-local', name: 'ComfyUI 本机', kind: 'comfyui', baseUrl: mock.base },
+      workflow: {
+        id: 'h3-ref2va', name: 'ref2va-only', file: 'h3-ref2va-only.json', candidates: [],
+        parameters: [{ id: 'p_first', name: 'first_frame', label: '首帧', nodeId: '2', inputKey: 'image' }],
+      },
+    };
+    const out = await media.comfyGenerateVideo('测试', {
+      active, projectId: '', firstFrame: firstJpg, duration: 2, maxPoll: 2,
+    });
+    assert.equal(mock.state.uploads, 0, 'ref2va-only 工作流不应上传首尾帧');
+    const h3 = JSON.parse(mock.state.captured.prompt['3'].inputs.h3_data);
+    assert.equal(h3.mode, 'ref2va');
+    assert.deepEqual(h3.slots.first, {});
+    assert.equal(mock.state.captured.prompt['2'].inputs.image, 'default.png');
+    assert.equal(out.frameInput.firstApplied, false);
+    assert.deepEqual(out.frameInput.skipped, ['first:h3_ref2va_only']);
+    assert.deepEqual(out.frameInput.h3, { mode: 'unsupported', nodes: 1 });
+  } finally {
+    await mock.close();
   }
 });
 

@@ -135,6 +135,24 @@ async function uploadComfyImage(base, abs) {
   return data.subfolder ? `${data.subfolder}/${name}` : name;
 }
 
+/**
+ * Whether a BanZhang H3 workflow loads fl2va-capable weights. CSGlideCastCS 只有切到
+ * fl2va 模式才会读取 slots.first / slots.last（或 first_frame / last_frame 端口）；
+ * ref2va 多参考模式会静默忽略首尾帧。这里只在模型配置里找 fl2va 权重，避免把
+ * 提示词或备注里的同名文字误判为能力。
+ */
+function workflowSupportsH3Fl2va(workflow) {
+  for (const node of Object.values(workflow || {})) {
+    const inputs = node?.inputs;
+    if (!inputs || typeof inputs !== 'object') continue;
+    for (const [key, val] of Object.entries(inputs)) {
+      if (key === 'h3_data' || key === 'desk_data' || key === 'rack_data' || key === 'dial_config') continue;
+      if (typeof val === 'string' && /fl2va/i.test(val) && /\.(safetensors|gguf|ckpt|pt|bin)\b/i.test(val)) return true;
+    }
+  }
+  return false;
+}
+
 export function renderShotSvg(shot, index, project = {}) {
   const visual = wrap(shot.visual || shot.prompt || '（无画面描述）', 42, 5);
   const dialogue = wrap(shot.dialogue || '', 46, 3);
@@ -461,7 +479,12 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
     const p = matchParam(key);
     if (p) { setInput(p, typeof raw === 'object' ? raw : String(raw)); manual.add(p); }
   }
-  // BanZhang H3 工作流：desk_data 存分镜音画时间线文案，h3_data 存帧长，rack_data 存参考素材位
+  // BanZhang H3 工作流：desk_data 存分镜音画时间线文案，h3_data 存帧长，rack_data 存参考素材位。
+  // 三采/续拍归档的 Ticket 与段落档案强制要求 chain.name（工程名）非空，且 clip/shot 至少一个非空：
+  // 以 Director 项目 ID 派生稳定的工程名，以镜头 ID 作为分段 uid，由 ComfyUI 首次执行时按 shot 自登记 clip。
+  const chainName = `Director-${String(opts.projectId || 'standalone').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'standalone'}`;
+  const chainShot = String(shotId || 'local-default').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96) || 'local-default';
+  const h3Targets = [];
   for (const node of Object.values(workflow)) {
     if (!node?.inputs || typeof node.inputs !== 'object') continue;
     if (node.class_type === 'CSGlideDeskCS' && typeof node.inputs.desk_data === 'string') {
@@ -470,7 +493,7 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
         const clip = d.cur || d.chain?.clip || 'clip_0001';
         d.segs = d.segs || {};
         d.segs[clip] = text;
-        if (shotId) d.chain = { ...(d.chain || {}), shot: shotId };
+        d.chain = { ...(d.chain || {}), name: chainName, clip, shot: chainShot };
         node.inputs.desk_data = JSON.stringify(d);
       } catch { node.inputs.desk_data = text; }
     } else if (node.class_type === 'CSGlideCastCS' && typeof node.inputs.h3_data === 'string') {
@@ -480,23 +503,73 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
           const fps = Number(d.fps || workflow['467']?.inputs?.['⏱️ 帧率'] || 24);
           d.length = Math.max(1, Math.round(duration * fps));
         }
-        if (shotId) d.chain = { ...(d.chain || {}), shot: shotId };
+        // 提交时清空 clip：让 CSGlideCastCS 按工程名 + shot uid 查找已有分段或安全自登记新段，
+        // 不携带从别处导入的旧 clip_xxxx（否则会触发 _SegBindingLost）。
+        d.chain = { ...(d.chain || {}), name: chainName, clip: '', shot: chainShot };
         node.inputs.h3_data = JSON.stringify(d);
+        h3Targets.push({ node, data: d });
       } catch {}
     }
   }
-  // 首/尾帧注入：仅对当前已启用（exposed）且语义明确匹配的参数生效，不猜测未知自定义槽位。
+  // 首/尾帧注入：
+  //   1) BanZhang CSGlideCastCS 工作流：自动切到 fl2va 模式并写入 h3_data.slots.first/last；
+  //      1224「minimax h3-三采」等使用 hybrid_fl2va_ref2va 权重的工作流即可真正使用首尾帧。
+  //      模型不支持 fl2va 时明确记为跳过，不假装已注入。
+  //   2) 其他工作流：仅对当前已启用（exposed）且语义明确匹配的参数生效，不猜测未知自定义槽位。
   const frameInput = {
     firstRequested: !!opts.firstFrame, lastRequested: !!opts.lastFrame,
     firstApplied: false, lastApplied: false, skipped: [],
   };
+  let h3Mode = 'none';
+  const uploadFrame = async (frameAbs, key) => {
+    try {
+      return await uploadComfyImage(base, frameAbs);
+    } catch (e) {
+      throw new Error(`ComfyUI ${key === 'first' ? '首帧' : '尾帧'}上传失败：${String(e.message || e).slice(0, 240)}`);
+    }
+  };
+  if (h3Targets.length && (opts.firstFrame || opts.lastFrame)) {
+    if (!workflowSupportsH3Fl2va(workflow)) {
+      h3Mode = 'unsupported';
+      frameInput.skipped.push(`${opts.firstFrame ? 'first' : 'last'}:h3_ref2va_only`);
+    } else {
+      const uploaded = { first: '', last: '' };
+      for (const [key, frameAbs] of [['first', opts.firstFrame], ['last', opts.lastFrame]]) {
+        if (!frameAbs) continue;
+        if (!fs.existsSync(frameAbs)) { frameInput.skipped.push(`${key}:missing_file`); continue; }
+        uploaded[key] = await uploadFrame(frameAbs, key);
+      }
+      if (uploaded.first || uploaded.last) {
+        h3Mode = 'fl2va';
+        for (const { node, data: d } of h3Targets) {
+          // h3_data 已在上面按镜头更新了 length / chain.shot，这里只改模式与首尾帧槽位。
+          d.mode = 'fl2va';
+          d.slots = d.slots && typeof d.slots === 'object' ? d.slots : {};
+          d.slots.first = uploaded.first ? { file: uploaded.first } : {};
+          d.slots.last = uploaded.last ? { file: uploaded.last } : {};
+          node.inputs.h3_data = JSON.stringify(d);
+        }
+        if (uploaded.first) {
+          frameInput.firstApplied = true;
+          frameInput.firstUploaded = uploaded.first;
+        }
+        if (uploaded.last) {
+          frameInput.lastApplied = true;
+          frameInput.lastUploaded = uploaded.last;
+        }
+      }
+    }
+  }
+  if (h3Mode !== 'none') frameInput.h3 = { mode: h3Mode, nodes: h3Targets.length };
   const applyFrame = async (frameAbs, matcher, key) => {
     if (!frameAbs) return;
+    // 已由 H3 结构化槽位处理（成功注入或明确不支持），不再尝试普通 exposed 参数。
+    if (h3Targets.length) return;
     if (!fs.existsSync(frameAbs)) { frameInput.skipped.push(`${key}:missing_file`); return; }
     const p = exposed.find(matcher);
     if (!p) { frameInput.skipped.push(`${key}:workflow_not_supported`); return; }
     try {
-      const uploaded = await uploadComfyImage(base, frameAbs);
+      const uploaded = await uploadFrame(frameAbs, key);
       setInput(p, uploaded);
       manual.add(p);
       frameInput[key === 'first' ? 'firstApplied' : 'lastApplied'] = true;

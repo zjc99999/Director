@@ -103,7 +103,7 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 | `providers.js` | LLM 配置解析、多服务商选项、`llmChat`/模型列表/连通性测试、JSON 抽取、`contextSummary`、`llmGenerate`、`localGenerate` |
 | `queue.js` | 串行任务队列；任务类型 `storyboard`、`asset_image`、`asset_audio`、`shot_video`、`episode_export`、`keyframe_generate`；对白 TTS 缓存与混音；`shot_video` 内按需生成边界关键帧、按优先级选择首/尾帧（入镜边界关键帧 > 上一镜尾帧 > 手动首帧；出镜边界关键帧 > 手动尾帧）、按引擎传递首/尾帧、生成后首/尾帧抽取与 `extra.continuity` / `extra.frame_input` 记录；P2 一致性校验循环（阈值、种子递增重试、保留最佳候选）并写入 `extra.continuity_check`；`episode_export` 透传 `use_transitions` / `transition_duration`；取消与恢复 |
 | `batch-runner.js` | 批量类型 `asset_prompt`、`shot_prompt`、`asset_image`、`asset_audio`、`shot_video`；SSE 事件、取消、防重复运行、逐项产出 |
-| `media.js` | 离线 SVG 渲染与播放器、ComfyUI 图片/音频/视频（视频支持首/尾帧上传并注入暴露参数）、Tela 视频、H3 直连视频（首/尾帧 data URL）、媒体能力探测、栅格化、`extractVideoFrame` / `frameAsDataUrl`、`compareImageSimilarity`（降采样 RGB24 像素 MAE 相似度）、`parseTransition` / `transitionPlan`、ffmpeg 合成（硬切拼接 + xfade/acrossfade 转场）与混音 |
+| `media.js` | 离线 SVG 渲染与播放器、ComfyUI 图片/音频/视频（普通工作流首/尾帧上传并注入暴露参数；BanZhang H3 `CSGlideDeskCS`/`CSGlideCastCS` 工作流自动写入文本、帧长、`chain.name/shot` 身份并切 `fl2va` 写入 `h3_data.slots.first/last`）、Tela 视频、H3 直连视频（首/尾帧 data URL）、媒体能力探测、栅格化、`extractVideoFrame` / `frameAsDataUrl`、`compareImageSimilarity`（降采样 RGB24 像素 MAE 相似度）、`parseTransition` / `transitionPlan`、ffmpeg 合成（硬切拼接 + xfade/acrossfade 转场）与混音 |
 | `keyframes.js` | 共用边界关键帧与一致性：`DEFAULT_CONSISTENCY_THRESHOLD=0.72` / `DEFAULT_CONSISTENCY_RETRIES=2` / `MAX_CONSISTENCY_ATTEMPTS=5`、`normalizeThreshold/normalizeRetries`、`buildBoundaryKeyframePrompt`、`listBoundaries`（按集分组排序）、`boundaryStatus` / `summarizeBoundaries`、`resolveShotKeyframeTargets`、`ensureBoundaryKeyframe`、`evaluateShotContinuity`、`recheckShotContinuity`、`acceptShotContinuity` |
 | `platform-settings.js` | 原平台设置库读写与自动备份、服务商增删改/默认项、工作流导入与图编辑、Tela 自动启动、连接测试、模型拉取、音色列表同步 |
 | `audio-normalize.js` | 媒体 URL 规整与音频提示词规范化 |
@@ -173,6 +173,7 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 - 一致性结果写入 `shot.extra.continuity_check`：`status`（`pass` / `fail` / `error` / `skipped` / `accepted`）、`passed`、`score`（各目标相似度最小值，0–1）、`threshold`、`targets[]`（`role:head|tail`、`boundary_id`、`keyframe`、`extracted`、`similarity`、`passed`、可选 `error`）、`reason`、`attempts`、`max_attempts`、`auto_retried`、`attempt_log[]`（`attempt`、`video_path`、`status`、`score`）、`updated_at`。只有 `fail` 会触发自动重试且每次用新种子；`error` 不重试；任务始终保留最高分候选成片并标记结果。`POST /api/shots/:id/continuity/recheck` 返回 `{continuity_check, extra}` 并保留旧的 `attempts/max_attempts/auto_retried/attempt_log`，清空 `manual_decision`；`POST /api/shots/:id/continuity/accept` 仅在存在未跳过校验且已有成片时可用，写 `status='accepted'`, `passed=false`, `manual_decision='accepted'`，不改动视频文件。
 - 相似度算法：`media.compareImageSimilarity(fileA, fileB)` 用 ffmpeg 把两图按 area 缩放到 32×18 RGB24 后计算逐字节平均绝对误差，`similarity = clamp(1 - MAE/255, 0, 1)`（4 位小数）；它是轻量像素级代理，不是人物身份/语义识别，阈值需按项目画风与视频模型实测调整。
 - 新引擎若需首/尾帧：在 `queue.js` 中按其接口约定转换帧（本地绝对路径 / data URL / 上传后文件名），在 `media.js` 中实现并在返回结果中带 `frameInput`，旧调用保持不带该字段的兼容性。
+- **BanZhang H3 三采工作流（1224）**：当 `comfyGenerateVideo` 在提交图中发现 `CSGlideDeskCS`（`desk_data`）与 `CSGlideCastCS`（`h3_data`）时，除写入分镜提示词与按 `fps` 计算的 `length` 外，还会以 `Director-<projectId|standalone>` 生成稳定的 `chain.name`、以规范化后的 `shotId` 生成 `chain.shot`；`desk_data` 保留时间段 `clip_0001` 并写入 `segs[clip]`，`h3_data.chain.clip` 提交时清空，让 ComfyUI 首次按 `shot` 自登记新分段、之后按 `shot` 复用（不能携带导入模板里旧工程的 `clip_xxxx`，否则触发 `_SegBindingLost`）。仅当工作流模型 `slots_config` 含 `fl2va` 权重（如 1224 模板的 `hybrid_fl2va_ref2va`）且提供了首/尾帧时，才把 `h3_data.mode` 切为 `fl2va` 并写入 `slots.first/last`，文件为 `/upload/image` 返回的临时文件名；无 fl2va 权重时保持原模式并记录 `frameInput.skipped`。真实工作流接入需同时满足 ComfyUI 侧 `ComfyUI-Banzhang-All` 版本的续拍归档约定（`chain.name` 非空、`clip`/`shot` 至少一个非空、导演台与文案台 `chain.name` 一致）。参考 API 模板：`web-director/workflows/minimax-h3-trisample-1224.api.json`。
 
 ### 5.2 SSE 事件
 
@@ -214,11 +215,12 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 
 - 优先复用 `platform-settings.js` 的 provider 结构（`kind`: `comfyui`/`tela` 或 LLM 兼容类型），在 `providerPresets.js` 增加预设，在后端测试/模型列表分支中支持其鉴权与探测方式。
 - ComfyUI 工作流通过「系统设置 → 对应服务 → 导入工作流」导入 API 格式 JSON，并在 `WorkflowEditor.vue` 中暴露 prompt/negative/seed/cfg/width/height 等参数；`parseWorkflowApiJson` 负责识别暴露参数。
+- 导入 BanZhang H3「minimax h3-三采-1224」类工作流时，直接导入 API 格式 JSON（模板在 `web-director/workflows/minimax-h3-trisample-1224.api.json`），不需要把 `first_frame`/`last_frame` 单独暴露成参数：`comfyGenerateVideo` 会自动识别 `CSGlideCastCS` 并按 `frameInput.h3` 记录是否切到 `fl2va`。导入后可调用 `POST /api/platform/settings/default`（body `{section:"video", value:"comfywf:<工作流ID>"}`）设为默认视频服务；ComfyUI 服务商地址指向实际实例（例如 `http://127.0.0.1:8189`）。若 ComfyUI 报 `Ticket 认段失败` / `h3_data.chain.name 为空`，优先核对本仓库 `media.js` 的 chain 注入与工作流版本，而不是启用 `BZ_TICKET_FALLBACK`。
 - Tela 服务商表单字段与默认值见 `TelaProviderFields.vue` 与 `platform-settings.js` 的 `ensureTelaRunning`/`testProvider`。
 
 ## 8. 验证与测试
 
-仓库已有四组后端自动化测试（共 17 项）：媒体核心（`web-director/server/test/media.test.mjs`）、关键帧单元（`web-director/server/test/keyframes.unit.test.mjs`）、真实 API 集成（`web-director/server/test/api.integration.test.mjs`）与 P2 连续性集成（`web-director/server/test/p2.integration.test.mjs`），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；尚无前端组件测试。本地验收按下述清单执行（`web-director/tools/` 为开发期本地诊断脚本与截图，已被 `.gitignore` 排除，不随仓库发布）：
+仓库已有四组后端自动化测试（共 19 项）：媒体核心（`web-director/server/test/media.test.mjs`）、关键帧单元（`web-director/server/test/keyframes.unit.test.mjs`）、真实 API 集成（`web-director/server/test/api.integration.test.mjs`）与 P2 连续性集成（`web-director/server/test/p2.integration.test.mjs`），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；尚无前端组件测试。本地验收按下述清单执行（`web-director/tools/` 为开发期本地诊断脚本与截图，已被 `.gitignore` 排除，不随仓库发布）：
 
 ```powershell
 # 1. 前端构建必须通过（当前实测 Vite 构建成功）
@@ -300,4 +302,4 @@ Invoke-WebRequest http://127.0.0.1:3105/ -UseBasicParsing # 确认返回 SPA 首
   - `chore: 更新依赖与忽略规则`
 - 一次提交只解决一个主题；前端改动附构建/页面验证结果，后端改动附冒烟接口结果与数据库副本验证说明。
 - 不提交 `web-director/config.json`、`node_modules/`、`web/dist/`、日志、工作区数据、`tools/` 与逆向分析产物。
-- 测试现状与演进：已使用 Node 内置 `node:test` 覆盖 `media.js` 的转场解析/合成与 ComfyUI/H3 首尾帧负载（本地 mock、临时目录）、`keyframes.js` 单元逻辑（分集边界排序、提示词哈希、阈值/重试规范化、边界状态、相似度评估分支）以及两套真实 Fastify 集成测试（`api.integration.test.mjs`：健康检查、项目、分镜保存、抽帧、成片导出接口与配置隔离；`p2.integration.test.mjs`：边界关键帧、自动重试/最佳候选、重新校验、人工确认与批量参数透传）；GitHub Actions（`.github/workflows/ci.yml`）在 Ubuntu + Node 22 上安装 ffmpeg 后执行 `npm test` 与 `npm run build`。后续建议补充前端 Vitest + Vue Test Utils 组件测试，并为 `asset-manager`/`agent` 等模块继续扩充集成用例。
+- 测试现状与演进：已使用 Node 内置 `node:test` 覆盖 `media.js` 的转场解析/合成、普通 ComfyUI/H3 直连首尾帧负载以及 BanZhang H3 工作流 `fl2va`/`chain` 注入与 ref2va-only 跳过逻辑（本地 mock、临时目录），`keyframes.js` 单元逻辑（分集边界排序、提示词哈希、阈值/重试规范化、边界状态、相似度评估分支）以及两套真实 Fastify 集成测试（`api.integration.test.mjs`：健康检查、项目、分镜保存、抽帧、成片导出接口与配置隔离；`p2.integration.test.mjs`：边界关键帧、自动重试/最佳候选、重新校验、人工确认与批量参数透传）；GitHub Actions（`.github/workflows/ci.yml`）在 Ubuntu + Node 22 上安装 ffmpeg 后执行 `npm test` 与 `npm run build`。后续建议补充前端 Vitest + Vue Test Utils 组件测试，并为 `asset-manager`/`agent` 等模块继续扩充集成用例。
