@@ -102,6 +102,7 @@ export const api = {
   deleteProvider: (section, id) => http.delete(`/platform/settings/providers/${section}/${id}`).then(r => r.data),
   setDefault: (section, value) => http.post('/platform/settings/default', { section, value }).then(r => r.data),
   importWorkflow: (section, data) => http.post('/platform/settings/workflows/import', { section, ...data }).then(r => r.data),
+  importVoiceCloneWorkflow: () => http.post('/platform/settings/workflows/import-voice-clone', {}).then(r => r.data),
   saveWorkflow: (section, id, patch) => http.post(`/platform/settings/workflows/${section}/${id}`, patch).then(r => r.data),
   saveWorkflowGraph: (section, id, content, syncParams) => http.put(`/platform/settings/workflows/${section}/${id}/graph`, { content, syncParams }).then(r => r.data),
   deleteWorkflow: (section, id) => http.delete(`/platform/settings/workflows/${section}/${id}`).then(r => r.data),

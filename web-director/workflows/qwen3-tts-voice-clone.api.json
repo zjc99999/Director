@@ -1,0 +1,53 @@
+{
+  "41": {
+    "inputs": {
+      "repo_id": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+      "source": "ModelScope",
+      "precision": "bf16",
+      "attention": "auto",
+      "local_model_path": ""
+    },
+    "class_type": "Qwen3Loader",
+    "_meta": {
+      "title": "Qwen3-TTS Loader (Base · 音色克隆)",
+      "cnr_id": "comfyui-qwen3-tts"
+    }
+  },
+  "44": {
+    "inputs": {
+      "audio": "mine-clean5-3.wav"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "参考音频",
+      "cnr_id": "comfy-core"
+    }
+  },
+  "45": {
+    "inputs": {
+      "model": ["41", 0],
+      "text": "用克隆出的声音朗读这一段新台词。",
+      "seed": 1,
+      "language": "Auto",
+      "ref_audio": ["44", 0],
+      "ref_text": "窗外的雨下了一整夜，第二天清早推开门，空气里全是泥土和青草的味道，院子里的花被打落了好几瓣。",
+      "max_new_tokens": 2048,
+      "ref_audio_max_seconds": 30
+    },
+    "class_type": "Qwen3VoiceClone",
+    "_meta": {
+      "title": "Qwen3-TTS Voice Clone",
+      "cnr_id": "comfyui-qwen3-tts"
+    }
+  },
+  "36": {
+    "inputs": {
+      "audio": ["45", 0]
+    },
+    "class_type": "PreviewAudio",
+    "_meta": {
+      "title": "预览音频",
+      "cnr_id": "comfy-core"
+    }
+  }
+}

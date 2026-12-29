@@ -31,6 +31,24 @@
               placeholder="例如：中年男性，朗诵，富有感情，洪亮" />
           </el-form-item>
 
+          <template v-if="isVoiceClone">
+            <el-divider content-position="left">音色克隆参考</el-divider>
+            <el-form-item label="参考音频（5–30 秒干净人声 / 角色试听音频）">
+              <div class="dm-ag__upload">
+                <el-upload :show-file-list="false" :auto-upload="false" :disabled="running"
+                  accept="audio/*" :on-change="onRefFile">
+                  <el-button size="small" :loading="uploadingRef">{{ refAudio ? '更换参考音频' : '上传参考音频' }}</el-button>
+                </el-upload>
+                <span v-if="refAudio" class="dm-muted">{{ refAudioName || refAudio }}</span>
+                <el-button v-if="refAudio" link type="danger" size="small" @click="clearRefAudio">清除</el-button>
+              </div>
+            </el-form-item>
+            <el-form-item label="参考音频逐字稿 ref_text（与音频内容一字不差，必填）">
+              <el-input v-model="refText" type="textarea" :rows="2" :disabled="running"
+                placeholder="填写参考音频里实际念出的原话；不要写（动作、语气）等舞台提示" />
+            </el-form-item>
+          </template>
+
           <el-divider v-if="extraParams.length || extraCandidates.length" content-position="left">工作流参数</el-divider>
           <div v-for="p in extraParams" :key="p.id || p.name" class="dm-ag__field">
             <label>{{ p.label || p.name }}</label>
@@ -53,7 +71,7 @@
     <template #footer>
       <el-button size="small" @click="emit('update:modelValue', false)">取消</el-button>
       <el-button size="small" type="primary" :loading="running"
-        :disabled="!choices.length || !prompt.trim() || !choiceId" @click="submit">
+        :disabled="!choices.length || !prompt.trim() || !choiceId || (isVoiceClone && (!refAudio || !refText.trim()))" @click="submit">
         {{ isCharacter ? '生成音色' : '生成音频' }}
       </el-button>
     </template>
@@ -75,6 +93,8 @@ const props = defineProps({
   initialPrompt: { type: String, default: '' },
   initialInstruct: { type: String, default: '' },
   initialName: { type: String, default: '' },
+  initialRefAudio: { type: String, default: '' },
+  initialRefText: { type: String, default: '' },
 });
 const emit = defineEmits(['update:modelValue', 'done']);
 const router = useRouter();
@@ -85,6 +105,10 @@ const choiceId = ref('');
 const name = ref('');
 const prompt = ref('');
 const instruct = ref('');
+const refAudio = ref('');
+const refAudioName = ref('');
+const refText = ref('');
+const uploadingRef = ref(false);
 const workflowValues = ref({});
 const running = ref(false);
 const progress = ref(0);
@@ -93,6 +117,7 @@ let pollTimer = null;
 
 const isCharacter = computed(() => Boolean(props.characterId));
 const active = computed(() => choices.value.find(c => c.id === choiceId.value) || null);
+const isVoiceClone = computed(() => Boolean(active.value?.isVoiceClone));
 const isHandled = p => /^(prompt|text|positive|instruct|seed)$/i.test(String(p.label || '')) || p.auto === true;
 const extraParams = computed(() => (active.value?.parameters || []).filter(p => !isHandled(p)));
 const extraCandidates = computed(() => (active.value?.candidates || []).filter(p => /language|repo_id|source|precision|attention|speaker|voice/i.test(String(p.label || ''))));
@@ -126,6 +151,9 @@ watch(() => props.modelValue, open => {
     name.value = props.initialName || (props.characterName ? `${props.characterName}的音色` : '生成的音频');
     prompt.value = props.initialPrompt || '';
     instruct.value = props.initialInstruct || '';
+    refAudio.value = props.initialRefAudio || '';
+    refAudioName.value = '';
+    refText.value = props.initialRefText || '';
     progress.value = 0;
     progressText.value = '';
     loadChoices();
@@ -135,6 +163,33 @@ watch(() => props.modelValue, open => {
 function onChoice() {
   applyChoice(active.value);
   api.syncAudioChoice(choiceId.value).catch(() => {});
+}
+
+function clearRefAudio() {
+  refAudio.value = '';
+  refAudioName.value = '';
+}
+
+async function onRefFile(file) {
+  const raw = file?.raw || file;
+  if (!raw) return;
+  uploadingRef.value = true;
+  try {
+    const base64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+      reader.onerror = reject;
+      reader.readAsDataURL(raw);
+    });
+    const r = await api.uploadMedia(raw.name, base64, 'audio', props.projectId || undefined);
+    refAudio.value = r?.path || r?.file || '';
+    refAudioName.value = raw.name;
+    ElMessage.success('参考音频已上传');
+  } catch (e) {
+    ElMessage.error(e.response?.data?.error || '上传参考音频失败');
+  } finally {
+    uploadingRef.value = false;
+  }
 }
 
 function goSettings() {
@@ -160,6 +215,8 @@ async function submit() {
       audioProviderId: choiceId.value,
       name: name.value.trim(),
       characterId: props.characterId || undefined,
+      refAudio: isVoiceClone.value ? refAudio.value : '',
+      refText: isVoiceClone.value ? refText.value.trim() : '',
     });
     const taskId = r?.tasks?.[0]?.id;
     if (taskId) await pollTask(taskId);
@@ -204,4 +261,6 @@ function pollTask(taskId) {
 .dm-ag__field label { width: 130px; flex: none; text-align: right; color: var(--dm-muted, #999); }
 .dm-ag__field :deep(.el-input) { flex: 1; }
 .dm-ag__progress { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; font-size: 12px; }
+.dm-ag__upload { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dm-ag__upload .dm-muted { font-size: 12px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

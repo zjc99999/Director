@@ -4,7 +4,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WORKSPACE, resolveMediaRoot, safeMediaPath } from './db.js';
 import { getConfig } from './config.js';
-import { resolveActive, getWorkflowFile, getPlatformSettings, listAudioChoices } from './platform-settings.js';
+import { resolveActive, getWorkflowFile, getPlatformSettings, listAudioChoices, isVoiceCloneAudio } from './platform-settings.js';
 import { emitProgress } from './events.js';
 
 const execFileAsync = promisify(execFile);
@@ -220,12 +220,14 @@ function comfyLastFrameParam(p) {
   return /尾帧|结束帧|末帧|last[_\s-]?(frame|image)|end[_\s-]?(frame|image)|tail[_\s-]?(frame|image)/i.test(label);
 }
 
-/** Upload a local image into ComfyUI's input directory and return the filename to reference in a workflow. */
-async function uploadComfyImage(base, abs) {
+/** Upload a local image/audio file into ComfyUI's input directory and return the filename to reference in a workflow. */
+async function uploadComfyFile(base, abs) {
   const ext = path.extname(abs).toLowerCase() || '.png';
+  const isAudio = ['.wav', '.mp3', '.flac', '.m4a', '.ogg', '.aac'].includes(ext);
   const form = new FormData();
   const buf = fs.readFileSync(abs);
-  form.append('image', new Blob([buf], { type: ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png' }), path.basename(abs));
+  const mime = isAudio ? 'audio/wav' : (ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png');
+  form.append('image', new Blob([buf], { type: mime }), path.basename(abs));
   form.append('type', 'input');
   form.append('overwrite', 'true');
   const res = await fetch(base + '/upload/image', { method: 'POST', body: form, signal: AbortSignal.timeout(60000) });
@@ -235,6 +237,7 @@ async function uploadComfyImage(base, abs) {
   if (!name) throw new Error('ComfyUI /upload/image 未返回文件名');
   return data.subfolder ? `${data.subfolder}/${name}` : name;
 }
+const uploadComfyImage = uploadComfyFile;
 
 /**
  * Whether a BanZhang H3 workflow loads fl2va-capable weights. CSGlideCastCS 只有切到
@@ -565,6 +568,8 @@ export async function comfyGenerateAudio(text, opts = {}) {
         const label = String(p.label || ''), name = String(p.name || '');
         const last = name.split('_').pop();
         if (p.promptRole === 'negative' || /negative/i.test(label)) setInput(p, opts.negativePrompt || '');
+        // 音色克隆的 ref_text 是参考音频的逐字稿，不能当成朗读文本 text 绑定
+        else if (p.promptRole === 'ref_text' || p.inputKey === 'ref_text') setInput(p, String(opts.refText || '').slice(0, 3000));
         // instruct 也标了 auto:true；只按 label / 末段名匹配，避免把 Qwen3VoiceDesign_language 当成 instruct
         else if (/instruct|voice.?design|style|emotion/i.test(label) || /(^|_)(instruct|voice.?design|style|emotion)$/i.test(last)) setInput(p, opts.instruct || '');
         else if (p.promptRole === 'positive' || p.auto || /^(prompt|text|positive)$/i.test(label)) {
@@ -579,6 +584,31 @@ export async function comfyGenerateAudio(text, opts = {}) {
     }
   }
   if (!workflow) throw new Error(`音频工作流不可用：${active?.workflow?.name || active?.provider?.name || '未选择'}`);
+  // Qwen3-TTS 音色克隆：上传参考音频并填入 LoadAudio，ref_text 必填（除非使用已保存的 QWEN3_PROMPT）
+  const cloneNodes = Object.entries(workflow).filter(([, n]) => /Qwen3VoiceClone/i.test(String(n?.class_type || '')));
+  if (cloneNodes.length) {
+    const refRel = String(opts.refAudio || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    // 资产 voicePath 通常记作 "generated/xxx.flac"（相对 media/），上传接口则记作 "media/generated/xxx.flac"
+    const refAudioAbs = refRel
+      ? (safeMediaPath(refRel, opts.projectId || '') || safeMediaPath('media/' + refRel, opts.projectId || '') || '')
+      : '';
+    if (refAudioAbs && fs.existsSync(refAudioAbs)) {
+      const uploaded = await uploadComfyFile(base, refAudioAbs);
+      const refLink = cloneNodes.flatMap(([, n]) => [n?.inputs?.ref_audio]).find(v => Array.isArray(v));
+      let target = refLink ? workflow[String(refLink[0])] : null;
+      if (!target) target = Object.values(workflow).find(n => /LoadAudio/i.test(String(n?.class_type || '')));
+      if (target?.inputs) target.inputs.audio = uploaded;
+    }
+    for (const [nodeId, n] of cloneNodes) {
+      if (!n?.inputs) continue;
+      const hasStoredPrompt = Array.isArray(n.inputs.prompt) || (opts.workflowValues && Object.entries(opts.workflowValues).some(([k, v]) => /prompt/i.test(k) && v !== ''));
+      if (!n.inputs.ref_text && !hasStoredPrompt) {
+        const refText = String(opts.refText || '').trim();
+        if (!refText) throw new Error(`音色克隆节点 ${nodeId} 缺少参考音频逐字稿 ref_text（请填写与参考音频内容一致的文字）`);
+        n.inputs.ref_text = refText.slice(0, 3000);
+      }
+    }
+  }
   const res = await fetch(base + '/prompt', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ prompt: workflow, client_id: 'director-web' }),

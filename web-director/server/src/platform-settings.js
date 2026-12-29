@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { ZHIPU_FREE_MODELS } from '../../web/src/common/providerPresets.js';
@@ -131,6 +132,14 @@ export function parseWorkflowApiJson(raw, section = 'image') {
         } else if (/^(prompt|text|seed|cfg|steps)$/i.test(inputKey)) exposed = true;
       } else if (section === 'video' && /^(prompt|text|duration|negative|seed|cfg|steps)$/i.test(inputKey)) {
         exposed = true;
+      } else if (section === 'audio') {
+        // Qwen3-TTS Voice Clone 需要 ref_text（参考音频逐字稿）与参考音频文件；
+        // ref_audio 是上游 AUDIO 连线，真正可填的是 LoadAudio.audio 文件名。
+        if (inputKey === 'ref_text') { label = 'ref_text'; promptRole = 'ref_text'; exposed = true; }
+        else if (inputKey === 'audio' && /LoadAudio/i.test(String(node.class_type || ''))) { valueRole = 'ref_audio_file'; exposed = false; }
+        else if (/^(ref_text|text|seed|instruct|language|speaker|repo_id|source|precision|attention|local_model_path|max_new_tokens|ref_audio_max_seconds)$/i.test(inputKey)) {
+          exposed = /^(text|seed|instruct)$/i.test(inputKey);
+        }
       }
       out.push({
         id: `${nodeId}:${inputKey}:${name}`,
@@ -143,6 +152,40 @@ export function parseWorkflowApiJson(raw, section = 'image') {
     }
   }
   return out;
+}
+
+/** Whether an audio workflow graph or parameter list targets Qwen3-TTS Voice Clone. */
+export function isVoiceCloneAudio(workflowOrParams) {
+  if (!workflowOrParams) return false;
+  if (Array.isArray(workflowOrParams)) {
+    return workflowOrParams.some(p => /Qwen3VoiceClone/i.test(String(p?.classType || '')) || p?.promptRole === 'ref_text');
+  }
+  return Object.values(workflowOrParams).some(n => /Qwen3VoiceClone/i.test(String(n?.class_type || '')));
+}
+
+/** Read a bundled API-format workflow template from web-director/workflows/. */
+export function getBundledWorkflow(filename) {
+  const safe = path.basename(String(filename || ''));
+  const abs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../workflows', safe);
+  if (!fs.existsSync(abs)) return null;
+  return JSON.parse(fs.readFileSync(abs, 'utf8'));
+}
+
+/** Import the bundled Qwen3-TTS Voice Clone workflow into the audio service choices. */
+export function importVoiceCloneWorkflow() {
+  const doc = getBundledWorkflow('qwen3-tts-voice-clone.api.json');
+  if (!doc) throw new Error('内置音色克隆工作流模板缺失');
+  const s = getPlatformSettings();
+  const existing = (s.sections?.audio?.workflows || []).find(w => isVoiceCloneAudio(w.parameters || w.candidates || []));
+  if (existing) return { workflow: existing, imported: false };
+  const provider = (s.sections?.audio?.providers || [])[0];
+  if (!provider) throw new Error('音频服务未配置 ComfyUI 服务商');
+  const res = importWorkflow('audio', {
+    name: 'Qwen3-TTS 音色克隆',
+    providerId: provider.id,
+    workflow: doc,
+  });
+  return { workflow: res.workflow, imported: true, defaultId: res.defaultId };
 }
 
 function withWorkflowFiles(list, dir) {
@@ -351,7 +394,9 @@ export function importWorkflow(section, { name, providerId, workflow, fileConten
   if (!key) throw new Error(`未知工作流类别: ${section}`);
   const dir = WORKFLOW_DIRS[section];
   fs.mkdirSync(dir, { recursive: true });
-  const doc = typeof fileContent === 'string' ? JSON.parse(fileContent) : fileContent;
+  const rawDoc = fileContent ?? workflow;
+  const doc = typeof rawDoc === 'string' ? JSON.parse(rawDoc) : rawDoc;
+  if (!doc || typeof doc !== 'object') throw new Error('工作流 JSON 内容为空');
   const params = parseWorkflowApiJson(doc, section);
   const prefix = WORKFLOW_PREFIX[section];
   const id = `${prefix}_web${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -487,6 +532,7 @@ export function listAudioChoices() {
       candidates: w.candidates || [],
       fileUrl: w.file ? `/api/platform/workflows/${encodeURIComponent(w.file)}?dir=audio-workflows` : '',
       nodeCount: w.nodeCount || 0,
+      isVoiceClone: isVoiceCloneAudio([...(w.parameters || []), ...(w.candidates || [])]),
     };
   });
   return { choices, defaultId: sec.defaultId || choices[0]?.id || '', providers, workflows };

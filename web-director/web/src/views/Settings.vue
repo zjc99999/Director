@@ -474,6 +474,10 @@
     <!-- 工作流导入弹窗 -->
     <el-dialog v-model="workflowDialog" :title="`导入 ${workflowSectionTitle} ComfyUI 工作流`" width="760px" top="4vh" class="dm-provider-dialog">
       <div class="dm-sub" style="margin-bottom:10px">{{ workflowImportHint }}</div>
+      <div v-if="workflowSection === 'audio'" class="dm-sub" style="margin-bottom:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span>Qwen3-TTS 的音色克隆分支（Qwen3VoiceClone + Base 模型）已内置，可直接导入，与「音色设计」并存。</span>
+        <el-button size="small" type="success" plain @click="importVoiceClone">导入内置音色克隆工作流</el-button>
+      </div>
       <el-form label-width="100px" size="small">
         <el-form-item label="名称"><el-input v-model="workflowName" placeholder="如：QwenImage2.1T2I-API" /></el-form-item>
         <el-form-item label="所属服务商">
@@ -1200,6 +1204,14 @@ async function saveWorkflow() {
     ElMessage.success(r.defaultId ? `已导入工作流并设为默认，解析 ${r.params} 个参数` : `已导入工作流，解析 ${r.params} 个参数`);
     await load();
   } catch (e) { ElMessage.error(e.message || '导入失败'); }
+}
+async function importVoiceClone() {
+  try {
+    const r = await api.importVoiceCloneWorkflow();
+    ElMessage.success(r.imported ? `已导入「${r.workflow.name}」，可在音频服务中选用` : '内置音色克隆工作流已存在，无需重复导入');
+    workflowDialog.value = false;
+    await load();
+  } catch (e) { ElMessage.error(e.response?.data?.error || e.message || '导入失败'); }
 }
 function openWorkflowEditor(section, row) {
   workflowEditSection.value = section;

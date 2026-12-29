@@ -140,6 +140,15 @@
             <el-input v-model="detail.attrs.voiceNotes" type="textarea" :rows="2" :disabled="locked || !!detail.locked"
               @blur="patch(detail, { attrs: { voiceNotes: detail.attrs.voiceNotes } })" />
           </el-form-item>
+          <el-form-item v-if="detail.type === 'character' || detail.type === 'audio'" label="音色克隆参考音频（media 下路径，留空则用 voicePath）">
+            <el-input v-model="detail.attrs.ref_audio" :disabled="locked || !!detail.locked"
+              placeholder="例如 generated/xxxx.flac 或 projects/.../assets/voices/xxx.flac"
+              @blur="patch(detail, { attrs: { ref_audio: detail.attrs.ref_audio } })" />
+          </el-form-item>
+          <el-form-item v-if="detail.type === 'character' || detail.type === 'audio'" label="参考音频逐字稿 ref_text（音色克隆用，去掉舞台提示）">
+            <el-input v-model="detail.attrs.ref_text" type="textarea" :rows="2" :disabled="locked || !!detail.locked"
+              @blur="patch(detail, { attrs: { ref_text: detail.attrs.ref_text } })" />
+          </el-form-item>
           <el-form-item v-if="detail.type !== 'audio'" label="负面提示词">
             <el-input v-model="detail.attrs.negativePrompt" type="textarea" :rows="2" :disabled="locked || !!detail.locked"
               @blur="patch(detail, { attrs: { negativePrompt: detail.attrs.negativePrompt } })" />
@@ -186,6 +195,8 @@
       :initial-name="audioGenAsset?.type === 'audio' ? audioGenAsset.name : ''"
       :initial-prompt="audioGenAsset?.attrs?.voicePrompt || audioGenAsset?.extra?.voicePrompt || ''"
       :initial-instruct="audioGenAsset?.attrs?.voiceNotes || audioGenAsset?.extra?.voiceNotes || ''"
+      :initial-ref-audio="audioGenAsset?.attrs?.ref_audio || audioGenAsset?.extra?.ref_audio || ''"
+      :initial-ref-text="audioGenAsset?.attrs?.ref_text || audioGenAsset?.extra?.ref_text || ''"
       @done="onAudioDone" />
     <VoiceLibraryDialog v-model="voiceLibOpen" :assets="all" :target-character="voiceLibTarget"
       @done="onAudioDone" />

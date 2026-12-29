@@ -771,6 +771,10 @@ app.post('/api/platform/settings/workflows/import', async (req, reply) => {
   try { return reply.code(201).send(ps.importWorkflow(b.section || 'image', b)); }
   catch (e) { return bad(reply, e.message, 400); }
 });
+app.post('/api/platform/settings/workflows/import-voice-clone', async (req, reply) => {
+  try { return reply.code(201).send(ps.importVoiceCloneWorkflow()); }
+  catch (e) { return bad(reply, e.message, 400); }
+});
 app.post('/api/platform/settings/workflows/:section/:id', async (req, reply) => {
   try { return ps.updateWorkflow(req.params.section, req.params.id, req.body || {}); }
   catch (e) { return bad(reply, e.message, 400); }
@@ -1034,6 +1038,13 @@ if (fs.existsSync(DIST)) {
 } else {
   await app.register(fastifyStatic, { root: path.join(WEB_ROOT, 'prototype'), prefix: '/' });
   console.warn('[web] web/dist missing — serving phase-1 prototype from web-director/web/prototype');
+}
+
+try {
+  const imported = ps.importVoiceCloneWorkflow();
+  if (imported.imported) console.log('[audio] 已导入内置 Qwen3-TTS 音色克隆工作流');
+} catch (err) {
+  console.warn('[audio] 导入内置音色克隆工作流失败：', err.message);
 }
 
 queue.recoverTasks();

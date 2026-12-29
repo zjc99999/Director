@@ -46,18 +46,24 @@ function extractSpokenText(shot, prompt) {
   return m ? stripSpeaker(m[1]) : '';
 }
 
-/** Synthesize the exact shot dialogue with the bound character's voice notes; cached on disk. */
-async function synthesizeDialogueAudio(shot, spokenText, voiceNotes, projectId, onProgress) {
+/** Synthesize the exact shot dialogue with the bound character's voice notes or cloned voice; cached on disk. */
+async function synthesizeDialogueAudio(shot, spokenText, voiceNotes, projectId, onProgress, voiceOpts = {}) {
   const text = String(spokenText || '').trim().slice(0, 600);
   if (!text || !listAudioChoices().choices.length) return '';
-  const key = crypto.createHash('sha1').update(`${text}\n${voiceNotes || ''}`).digest('hex');
+  const refAudio = String(voiceOpts.refAudio || '').trim();
+  const refText = String(voiceOpts.refText || '').trim();
+  const choiceId = String(voiceOpts.choiceId || '').trim();
+  const key = crypto.createHash('sha1').update(`${text}\n${voiceNotes || ''}\n${refAudio}\n${refText}\n${choiceId}`).digest('hex');
   const dir = path.join(resolveMediaRoot(projectId), 'media', 'generated');
   const cached = ['wav', 'flac', 'mp3', 'm4a', 'ogg']
     .map(ext => path.join(dir, `dialogue_${key}.${ext}`)).find(f => fs.existsSync(f));
   if (cached) return cached;
   try {
-    onProgress?.('正在用角色音色合成镜头对白（Qwen3-TTS）…');
-    const gen = await comfyGenerateAudio(text, { instruct: voiceNotes || '', projectId });
+    onProgress?.(refAudio ? '正在用角色克隆音色合成镜头对白（Qwen3-TTS）…' : '正在用角色音色合成镜头对白（Qwen3-TTS）…');
+    const gen = await comfyGenerateAudio(text, {
+      instruct: voiceNotes || '', projectId,
+      refAudio, refText, choiceId: choiceId || undefined,
+    });
     const src = safeMediaPath(gen.path, projectId);
     if (!src || !fs.existsSync(src)) return '';
     const ext = path.extname(src) || '.wav';
@@ -180,14 +186,19 @@ async function execute(task, params) {
       // 对齐原版 AudioGenDialog：text = 朗读文本/正向提示词；instruct = 音色设计说明
       const text = String(params.text || params.voicePrompt || extra.voicePrompt || extra.voiceNotes || asset.description || asset.name || '').trim();
       const instruct = String(params.instruct ?? params.workflowValues?.instruct ?? extra.voiceNotes ?? extra.voicePrompt ?? '').trim();
+      const refAudio = String(params.refAudio || extra.ref_audio || '').trim();
+      const refText = String(params.refText || extra.ref_text || '').trim();
       const generated = await comfyGenerateAudio(text, {
         instruct, workflowValues: params.workflowValues, choiceId: params.audioProviderId,
         negativePrompt: params.negativePrompt, seed: params.seed, projectId: studio.project.id, isCancelled: check,
+        refAudio, refText,
       });
       const path = generated.path;
       const ownerId = params.characterId || (asset.type === 'character' ? asset.id : '');
       const voiceName = String(params.name || '').trim() || (ownerId && asset.type === 'character' ? `${asset.name}的音色` : asset.name);
       const common = { voicePath: path, voicePrompt: text, voiceNotes: instruct };
+      if (refAudio) common.ref_audio = refAudio;
+      if (refText) common.ref_text = refText;
       if (asset.type === 'character') {
         saveAsset({ id: asset.id, project_id: asset.project_id,
           attrs: { ...common, voiceName }, extra: { ...(asset.extra || {}), ...common, voiceName },
@@ -447,10 +458,16 @@ async function execute(task, params) {
         && ((setup.voiceNames || []).some(n => a.name.includes(String(n)))
           || (setup.refAudioIds || []).includes(a.id)));
       const voiceNotes = String(voiceAsset?.attrs?.voiceNotes || voiceAsset?.extra?.voiceNotes || '').trim();
+      const voiceAttrs = { ...(voiceAsset?.attrs || {}), ...(voiceAsset?.extra || {}) };
+      const refAudio = String(voiceAttrs.ref_audio || voiceAttrs.voicePath || voiceAsset?.image_path || '').trim();
+      // 试听句里的（动作/气口提示）不是实际念出的字，克隆参考逐字稿要去掉，否则会被照读
+      const refText = String(voiceAttrs.ref_text || voiceAttrs.voicePrompt || '')
+        .replace(/[（(][^）)]*[）)]/g, '').trim();
       let dialogueAudio = '';
       if (spokenText && (useTela || useComfy)) {
         dialogueAudio = await synthesizeDialogueAudio(shot, spokenText, voiceNotes, studio.project.id,
-          msg => setTask(task.id, { detail: msg }));
+          msg => setTask(task.id, { detail: msg }),
+          { refAudio: refAudio && voiceAsset ? refAudio : '', refText: refText && voiceAsset ? refText : '' });
         check();
       }
       // —— 通用平滑过渡闭环：按边界兼容性自动选模式，失败时降级重试并检测镜头内跳变。 ——
