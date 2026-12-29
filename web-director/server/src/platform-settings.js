@@ -52,7 +52,7 @@ const SECTION_KEYS = {
   agent: AGENT_KEYS,
   basic: ['workspace_dir', 'pm_custom_llm_providers', 'dm_agent_default_provider'],
   image: ['dm_image_providers', 'dm_comfy_workflows', 'dm_image_default_id'],
-  audio: ['dm_audio_providers', 'dm_audio_workflows', 'dm_audio_default_id'],
+  audio: ['dm_audio_providers', 'dm_audio_workflows', 'dm_audio_default_id', 'dm_audio_voice_usage'],
   video: ['dm_video_providers', 'dm_video_workflows', 'dm_video_default_id'],
   music: ['dm_music_providers', 'dm_music_workflows', 'dm_music_default_id'],
 };
@@ -161,6 +161,45 @@ export function isVoiceCloneAudio(workflowOrParams) {
     return workflowOrParams.some(p => /Qwen3VoiceClone/i.test(String(p?.classType || '')) || p?.promptRole === 'ref_text');
   }
   return Object.values(workflowOrParams).some(n => /Qwen3VoiceClone/i.test(String(n?.class_type || '')));
+}
+
+/** Visual configuration for asset voice design and video dialogue cloning. */
+export const VOICE_USAGE_KEY = 'dm_audio_voice_usage';
+export const DEFAULT_VOICE_USAGE = {
+  designChoiceId: '',     // explicit workflow for asset voice design; '' = audio default / first design workflow
+  cloneChoiceId: '',      // explicit workflow for shot dialogue cloning; '' = auto pick voice-clone workflow
+  dialogueMode: 'clone',  // clone | design | off
+  h3AudioRef: true,       // inject synthesized dialogue as H3 @音频1 reference
+  bgMixMode: 'replace',   // replace | mix | off  (how H3 original audio is handled when dialogue exists)
+  voiceVolume: 1.25,
+};
+
+export function normalizeVoiceUsage(raw = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const mode = ['clone', 'design', 'off'].includes(r.dialogueMode) ? r.dialogueMode : DEFAULT_VOICE_USAGE.dialogueMode;
+  const bg = ['replace', 'mix', 'off'].includes(r.bgMixMode) ? r.bgMixMode : DEFAULT_VOICE_USAGE.bgMixMode;
+  const vol = Number(r.voiceVolume);
+  return {
+    designChoiceId: String(r.designChoiceId || ''),
+    cloneChoiceId: String(r.cloneChoiceId || ''),
+    dialogueMode: mode,
+    h3AudioRef: r.h3AudioRef !== false,
+    bgMixMode: bg,
+    voiceVolume: Number.isFinite(vol) && vol >= 0.2 && vol <= 3 ? vol : DEFAULT_VOICE_USAGE.voiceVolume,
+  };
+}
+
+export function getVoiceUsage() {
+  const db = openDb();
+  if (!db) return { ...DEFAULT_VOICE_USAGE };
+  try { return normalizeVoiceUsage(readRaw(db, VOICE_USAGE_KEY, {})); }
+  finally { db.close(); }
+}
+
+export function setVoiceUsage(patch = {}) {
+  const next = normalizeVoiceUsage({ ...getVoiceUsage(), ...(patch || {}) });
+  updatePlatformSettings({ [VOICE_USAGE_KEY]: next });
+  return next;
 }
 
 /** Read a bundled API-format workflow template from web-director/workflows/. */
@@ -314,6 +353,11 @@ export function getPlatformSettings() {
           providers: raw.dm_audio_providers || [],
           defaultId: raw.dm_audio_default_id || '',
           workflows: withWorkflowFiles(raw.dm_audio_workflows, AUDIO_WF_DIR),
+          voiceUsage: normalizeVoiceUsage(raw.dm_audio_voice_usage),
+          workflowTypes: {
+            design: (raw.dm_audio_workflows || []).find(w => !isVoiceCloneAudio([...(w.parameters || []), ...(w.candidates || [])]))?.id || '',
+            clone: (raw.dm_audio_workflows || []).find(w => isVoiceCloneAudio([...(w.parameters || []), ...(w.candidates || [])]))?.id || '',
+          },
         },
         video: {
           providers: raw.dm_video_providers || [],

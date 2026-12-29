@@ -788,6 +788,10 @@ app.post('/api/platform/settings/default', async (req, reply) => {
   try { return ps.setDefault(b.section, b.value); }
   catch (e) { return bad(reply, e.message, 400); }
 });
+app.post('/api/platform/settings/voice-usage', async (req, reply) => {
+  try { return { voiceUsage: ps.setVoiceUsage(req.body || {}) }; }
+  catch (e) { return bad(reply, e.message, 400); }
+});
 app.post('/api/platform/settings/workflows/import', async (req, reply) => {
   const b = req.body || {};
   try { return reply.code(201).send(ps.importWorkflow(b.section || 'image', b)); }

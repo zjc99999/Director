@@ -648,7 +648,7 @@ export async function comfyGenerateAudio(text, opts = {}) {
     const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
     const abs = path.join(dir, `${safeId(prompt_id)}.${ext}`);
     fs.writeFileSync(abs, Buffer.from(await view.arrayBuffer()));
-    return { path: relPath(abs, projectId), prompt_id, filename: file.filename };
+    return { path: relPath(abs, projectId), prompt_id, filename: file.filename, abs };
   }
   throw new Error('ComfyUI 音频生成超时');
 }
@@ -778,6 +778,30 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
     }
   }
   if (h3Mode !== 'none') frameInput.h3 = { mode: h3Mode, nodes: h3Targets.length };
+  // H3 音频参考：把先期合成的角色克隆对白上传到媒体架 @音频1，
+  // 让视频模型沿用该音色而不是自行生成乱语；时长至少覆盖片长，避免 5 秒截断。
+  const audioRefInput = { requested: !!opts.audioRef, uploaded: '', applied: false };
+  if (h3Targets.length && opts.audioRef && fs.existsSync(opts.audioRef)) {
+    const uploadedAudio = await uploadComfyFile(base, opts.audioRef);
+    audioRefInput.uploaded = uploadedAudio;
+    for (const node of Object.values(workflow)) {
+      if (node?.class_type === 'CSGlideH3MediaRackCS' && typeof node.inputs?.rack_data === 'string') {
+        try {
+          const r = JSON.parse(node.inputs.rack_data);
+          r.slots = r.slots && typeof r.slots === 'object' ? r.slots : {};
+          r.slots.audios = [{ file: uploadedAudio, start: 0 }];
+          r.ref_audio_seconds = Math.max(Number(r.ref_audio_seconds) || 0, duration);
+          node.inputs.rack_data = JSON.stringify(r);
+          audioRefInput.applied = true;
+        } catch {}
+      }
+    }
+    for (const { node, data: d } of h3Targets) {
+      d.slots = d.slots && typeof d.slots === 'object' ? d.slots : {};
+      d.slots.audios = [{ file: uploadedAudio, start: 0 }];
+      node.inputs.h3_data = JSON.stringify(d);
+    }
+  }
   const applyFrame = async (frameAbs, matcher, key) => {
     if (!frameAbs) return;
     // 已由 H3 结构化槽位处理（成功注入或明确不支持），不再尝试普通 exposed 参数。
@@ -861,7 +885,7 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
     const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
     const abs = path.join(dir, `${safeId(prompt_id)}.${ext}`);
     fs.writeFileSync(abs, Buffer.from(await view.arrayBuffer()));
-    return { path: relPath(abs, projectId), prompt_id, filename: file.filename, workflowId: wf.id, frameInput };
+    return { path: relPath(abs, projectId), prompt_id, filename: file.filename, workflowId: wf.id, frameInput, audioRefInput };
   }
   throw new Error('ComfyUI 视频生成超时（工作流长时间未返回结果）');
 }
@@ -1090,7 +1114,7 @@ export async function mixAudioIntoVideo(videoAbs, audioAbs, opts = {}) {
   const hasBg = hasAudioStream(videoAbs, ffmpeg);
   const filter = [
     `[1:a]adelay=${delay}|${delay},apad,atrim=0:${duration},volume=${opts.voiceVolume ?? 1.2}[vo]`,
-    hasBg ? `[0:a]volume=${opts.bgVolume ?? 0.45}[bg];[bg][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`
+    hasBg && !opts.replaceBg ? `[0:a]volume=${opts.bgVolume ?? 0.45}[bg];[bg][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`
       : `[vo]anull[aout]`,
   ].join(';');
   const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoAbs, '-i', audioAbs,

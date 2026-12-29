@@ -265,6 +265,47 @@
 
       <!-- 音频服务 -->
       <el-tab-pane label="音频服务" name="audio">
+        <div class="dm-card" style="margin-bottom:16px">
+          <h3 class="dm-gold" style="margin:0 0 6px">音色使用配置（资产设计 / 视频对白克隆）</h3>
+          <div class="dm-sub" style="margin-bottom:12px;line-height:1.7">
+            资产页生成角色音色使用「音色设计」工作流；分镜生视频时先用该角色的音色作参考克隆出本镜对白，
+            再将克隆对白作为 H3 的 <code>@音频1</code> 参考送入视频生成，最后替换（或混入）视频模型自带音轨。
+          </div>
+          <el-form :model="voiceUsage" label-width="170px" size="small">
+            <el-form-item label="资产设计音色工作流">
+              <el-select v-model="voiceUsage.designChoiceId" clearable placeholder="自动（默认音色设计工作流）" style="width:100%">
+                <el-option v-for="w in audioWorkflows" :key="w.id" :label="`${w.name}${w.isVoiceClone ? '（克隆）' : ''}`" :value="w.id" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="视频对白克隆工作流">
+              <el-select v-model="voiceUsage.cloneChoiceId" clearable placeholder="自动（匹配音色克隆工作流）" style="width:100%">
+                <el-option v-for="w in audioWorkflows" :key="w.id" :label="`${w.name}${w.isVoiceClone ? '（克隆）' : ''}`" :value="w.id" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="分镜对白音色模式">
+              <el-radio-group v-model="voiceUsage.dialogueMode">
+                <el-radio-button value="clone">克隆资产音色（推荐）</el-radio-button>
+                <el-radio-button value="design">按音色说明重新设计</el-radio-button>
+                <el-radio-button value="off">关闭（由视频模型自行发音）</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+            <el-form-item label="克隆对白送入 H3 参考">
+              <el-switch v-model="voiceUsage.h3AudioRef" />
+              <span class="dm-muted" style="margin-left:8px;font-size:12px">开启后注入 H3 媒体架 @音频1，视频模型跟随克隆音色与节奏</span>
+            </el-form-item>
+            <el-form-item label="视频原声处理">
+              <el-radio-group v-model="voiceUsage.bgMixMode">
+                <el-radio-button value="replace">替换原声（避免乱语）</el-radio-button>
+                <el-radio-button value="mix">低音量混入原声</el-radio-button>
+                <el-radio-button value="off">不混音</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+            <el-form-item label="对白音量"><el-input-number v-model="voiceUsage.voiceVolume" :min="0.2" :max="3" :step="0.05" /></el-form-item>
+            <el-form-item>
+              <el-button type="primary" @click="saveVoiceUsage" :loading="saving">保存音色配置</el-button>
+            </el-form-item>
+          </el-form>
+        </div>
         <ServiceSection section="audio" title="音频生成服务" :settings="platform?.sections?.audio"
                         :workflow-label="'ComfyUI 音频工作流 (dm_audio_workflows)'"
                         @refresh="load" @test="test" @refresh-models="refreshSectionModels" @add-provider="openProvider('audio')" @edit-provider="openProvider"
@@ -540,6 +581,8 @@ const route = useRoute();
 
 const tab = ref(['general', 'workspace', 'agent', 'image', 'audio', 'music', 'video', 'status'].includes(route.query.tab) ? route.query.tab : 'agent');
 const platform = ref(null);
+const voiceUsage = reactive({ designChoiceId: '', cloneChoiceId: '', dialogueMode: 'clone', h3AudioRef: true, bgMixMode: 'replace', voiceVolume: 1.25 });
+const audioWorkflows = computed(() => platform.value?.sections?.audio?.workflows || []);
 const health = ref(null);
 const cfg = ref({});
 const models = ref([]);
@@ -768,6 +811,7 @@ function syncCurrentModel() {
 async function load() {
   platform.value = await api.platformSettings().catch(() => ({ available: false }));
   const p = platform.value || {};
+  Object.assign(voiceUsage, p.sections?.audio?.voiceUsage || {});
   workspaceDir.value = p.sections?.workspace?.workspace_dir || p.sections?.basic?.workspace_dir || '';
   const g = p.sections?.general || {};
   Object.assign(general, {
@@ -1145,6 +1189,14 @@ async function removeProvider(section, row) {
 async function setDefault(section, value) {
   try { await api.setDefault(section, value); ElMessage.success('默认服务已更新'); await load(); }
   catch (e) { ElMessage.error(e.message || '设置失败'); }
+}
+async function saveVoiceUsage() {
+  try {
+    const r = await api.saveVoiceUsage({ ...voiceUsage });
+    Object.assign(voiceUsage, r?.voiceUsage || {});
+    ElMessage.success('音色使用配置已保存');
+    await load();
+  } catch (e) { ElMessage.error(e.message || '保存音色配置失败'); }
 }
 function openWorkflow(section, providerId = '') {
   workflowSection.value = section;

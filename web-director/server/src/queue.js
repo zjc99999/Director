@@ -5,7 +5,7 @@ import { all, get, run, now, uid, updateRow, insertRow, parseJson, safeMediaPath
 import { loadStudio, createTask } from './actions.js';
 import { saveAsset } from './asset-manager.js';
 import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities, extractVideoFrame, frameAsDataUrl, isH3ComfyWorkflow } from './media.js';
-import { resolveActive, getPlatformSettings, listAudioChoices, resolveAudioChoiceId } from './platform-settings.js';
+import { resolveActive, getPlatformSettings, listAudioChoices, resolveAudioChoiceId, getVoiceUsage } from './platform-settings.js';
 import { ensureBoundaryKeyframe, resolveShotKeyframeTargets, evaluateShotContinuity, normalizeThreshold, normalizeRetries } from './keyframes.js';
 import * as continuity from './continuity.js';
 import * as h3Prompt from './h3-prompt.js';
@@ -34,39 +34,73 @@ function relUnderMedia(abs, projectId = '') {
 }
 
 /** Exact spoken line for a shot, from dialogue or from the H3 overall_soundscape section. */
-function extractSpokenText(shot, prompt) {
+export function extractSpokenText(shot, prompt) {
   const stripSpeaker = (s) => {
     let t = String(s || '').trim().replace(/^(?:旁白|对白)[：:]\s*/, '');
     const sp = t.match(/^[^：:。！？\n]{1,24}[：:]\s*(.+)$/);
     if (sp) t = sp[1].trim();
-    return t.split(/(?:音色|声场|禁止|空间感|语速|【)/)[0].trim();
+    return t.split(/(?:音色|声场|禁止|空间感|语速|【)/)[0]
+      .replace(/(?:[…]+|\.{2,})$/g, '')
+      .replace(/^[「『"“'‘]+|[」』"”'’]+$/g, '')
+      .replace(/(?:[…]+|\.{2,})$/g, '')
+      .trim();
   };
   const raw = String(shot.dialogue || '').trim();
-  if (raw) return stripSpeaker(raw);
+  // 「（无对白）音效…」「字幕（…）：…」不是角色念白，不送进 TTS
+  if (raw) return /^(?:（无对白）|\(无对白\)|字幕)/.test(raw) ? '' : stripSpeaker(raw);
   const m = String(prompt || '').match(/(?:对白|台词)(?:（[^）]*）|\([^)]*\))?[：:]\s*([^【\n]+)/);
   return m ? stripSpeaker(m[1]) : '';
+}
+
+/** Resolve a media-relative path returned by ComfyUI against the project's media root. */
+export function resolveMediaFilePath(rel, projectId = '') {
+  const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/^media\//, '');
+  if (!clean) return '';
+  const root = path.resolve(resolveMediaRoot(projectId), 'media');
+  const abs = path.resolve(root, clean);
+  if (abs.startsWith(root + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+  return safeMediaPath('media/' + clean, projectId) || safeMediaPath(clean, projectId) || '';
+}
+
+/** Choose the audio workflow for a shot's dialogue from the visual voice-usage settings. */
+export function pickDialogueChoiceId({ refAudio = '', refText = '', voiceUsage = {}, choices = [] } = {}) {
+  const clone = choices.find(c => c.isVoiceClone);
+  const design = choices.find(c => !c.isVoiceClone);
+  const byId = id => choices.find(c => c.id === id)?.id || '';
+  if (voiceUsage.dialogueMode === 'design') return byId(voiceUsage.designChoiceId) || design?.id || '';
+  if (voiceUsage.dialogueMode === 'clone') {
+    return byId(voiceUsage.cloneChoiceId) || (refAudio && refText && clone ? clone.id : '')
+      || byId(voiceUsage.designChoiceId) || design?.id || '';
+  }
+  return '';
 }
 
 /** Synthesize the exact shot dialogue with the bound character's voice notes or cloned voice; cached on disk. */
 async function synthesizeDialogueAudio(shot, spokenText, voiceNotes, projectId, onProgress, voiceOpts = {}) {
   const text = String(spokenText || '').trim().slice(0, 600);
-  if (!text || !listAudioChoices().choices.length) return '';
+  const usage = getVoiceUsage();
+  const choices = listAudioChoices().choices;
+  if (!text || !choices.length || usage.dialogueMode === 'off') return '';
   const refAudio = String(voiceOpts.refAudio || '').trim();
   const refText = String(voiceOpts.refText || '').trim();
   const choiceId = String(voiceOpts.choiceId || '').trim()
+    || pickDialogueChoiceId({ refAudio, refText, voiceUsage: usage, choices })
     || resolveAudioChoiceId({ refAudio, refText });
-  const key = crypto.createHash('sha1').update(`${text}\n${voiceNotes || ''}\n${refAudio}\n${refText}\n${choiceId}`).digest('hex');
+  const isClone = !!choices.find(c => c.id === choiceId)?.isVoiceClone;
+  const useRef = isClone && refAudio && refText;
+  const key = crypto.createHash('sha1').update(`v2\n${text}\n${voiceNotes || ''}\n${useRef ? refAudio : ''}\n${useRef ? refText : ''}\n${choiceId}`).digest('hex');
   const dir = path.join(resolveMediaRoot(projectId), 'media', 'generated');
   const cached = ['wav', 'flac', 'mp3', 'm4a', 'ogg']
     .map(ext => path.join(dir, `dialogue_${key}.${ext}`)).find(f => fs.existsSync(f));
   if (cached) return cached;
   try {
-    onProgress?.(refAudio ? '正在用角色克隆音色合成镜头对白（Qwen3-TTS）…' : '正在用角色音色合成镜头对白（Qwen3-TTS）…');
+    onProgress?.(useRef ? '正在用角色克隆音色合成镜头对白（Qwen3-TTS）…' : '正在用角色音色合成镜头对白（Qwen3-TTS）…');
     const gen = await comfyGenerateAudio(text, {
       instruct: voiceNotes || '', projectId,
-      refAudio, refText, choiceId: choiceId || undefined,
+      refAudio: useRef ? refAudio : '', refText: useRef ? refText : '',
+      choiceId: choiceId || undefined,
     });
-    const src = safeMediaPath(gen.path, projectId);
+    const src = gen.abs && fs.existsSync(gen.abs) ? gen.abs : resolveMediaFilePath(gen.path, projectId);
     if (!src || !fs.existsSync(src)) return '';
     const ext = path.extname(src) || '.wav';
     const dst = path.join(dir, `dialogue_${key}${ext}`);
@@ -192,7 +226,9 @@ async function execute(task, params) {
       const refText = String(params.refText || extra.ref_text || '').trim();
       const generated = await comfyGenerateAudio(text, {
         instruct, workflowValues: params.workflowValues,
-        choiceId: String(params.audioProviderId || '').trim() || resolveAudioChoiceId({ refAudio, refText }),
+        choiceId: String(params.audioProviderId || '').trim()
+          || listAudioChoices().choices.find(c => c.id === getVoiceUsage().designChoiceId)?.id
+          || (refAudio && refText ? resolveAudioChoiceId({ refAudio, refText }) : ''),
         negativePrompt: params.negativePrompt, seed: params.seed, projectId: studio.project.id, isCancelled: check,
         refAudio, refText,
       });
@@ -485,6 +521,7 @@ async function execute(task, params) {
       // 试听句里的（动作/气口提示）不是实际念出的字，克隆参考逐字稿要去掉，否则会被照读
       const refText = String(voiceAttrs.ref_text || voiceAttrs.voicePrompt || '')
         .replace(/[（(][^）)]*[）)]/g, '').trim();
+      const voiceUsage = getVoiceUsage();
       let dialogueAudio = '';
       if (spokenText && (useTela || useComfy)) {
         dialogueAudio = await synthesizeDialogueAudio(shot, spokenText, voiceNotes, studio.project.id,
@@ -534,6 +571,11 @@ async function execute(task, params) {
           const fullPrompt = useH3Prompt
             ? [subjectManifest, generationPrompt].filter(Boolean).join('\n')
             : [refManifest, generationPrompt, soundscapeLine].filter(Boolean).join('\n');
+          // 有克隆对白并开启 H3 音频参考时，显式告诉视频模型沿用 @音频1 的音色，禁止另造对白。
+          const audioRefPromptLine = dialogueAudio && useComfy && voiceUsage.h3AudioRef
+            ? 'Audio 1 is the exact cloned voice reference for the spoken dialogue; match its timbre and speaking pace, and do not invent any extra or garbled speech.'
+            : '';
+          const fullPromptWithAudio = [fullPrompt, audioRefPromptLine].filter(Boolean).join('\n');
           // strict 首次保留完整尾帧 guide；重试时减半，降级模式完全关闭尾帧 guide。
           const guideFrames = mode === 'strict'
             ? Math.max(0, initialDecision.tailGuideFrames - (attempt >= 2 ? 17 : 0))
@@ -559,11 +601,12 @@ async function execute(task, params) {
           } else if (useComfy) {
             const provider = active?.provider || {};
             setTask(task.id, { detail: `ComfyUI 视频工作流「${active?.workflow?.name || provider.name || '默认'}」渲染镜头 ${shot.number} ${modeTag}…${attempt > 1 ? ` [平滑重试 ${attempt}/${maxAttempts}]` : ''}` });
-            result = await comfyGenerateVideo(fullPrompt, {
+            result = await comfyGenerateVideo(fullPromptWithAudio, {
               provider, active, workflowValues: params.workflowValues,
               firstFrame: frames.firstFrameAbs || undefined, lastFrame: frames.lastFrameAbs || undefined,
               duration, shotId: shot.id, seed: attemptSeed,
               h3TailGuideFrames: guideFrames,
+              audioRef: dialogueAudio && voiceUsage.h3AudioRef ? dialogueAudio : undefined,
               projectId: studio.project.id, isCancelled: check,
               onProgress: msg => setTask(task.id, { detail: msg }),
             });
@@ -590,8 +633,14 @@ async function execute(task, params) {
           check(); // 渲染过程中若被取消，不要再把成片写入分镜与调用记录
           const videoAbs = absOf(result.path);
           if (dialogueAudio && videoAbs) {
-            setTask(task.id, { detail: `正在混入镜头对白（${spokenText.slice(0, 24)}…）` });
-            await mixAudioIntoVideo(videoAbs, dialogueAudio, { duration });
+            if (voiceUsage.bgMixMode !== 'off') {
+              setTask(task.id, { detail: `正在混入镜头对白（${spokenText.slice(0, 24)}…）` });
+              await mixAudioIntoVideo(videoAbs, dialogueAudio, {
+                duration,
+                replaceBg: voiceUsage.bgMixMode === 'replace',
+                voiceVolume: voiceUsage.voiceVolume,
+              });
+            }
           }
           // 抽帧文件按“本次运行 + 尝试次数”隔离，避免新一次尝试覆盖旧成片正在引用的预览帧。
           let headTmp = '', tailTmp = '', preTailTmp = '';
@@ -667,6 +716,15 @@ async function execute(task, params) {
       });
       const latestShot = get('SELECT extra FROM dm_shots WHERE id=?', [shot.id]);
       const nextExtra = { ...parseJson(latestShot?.extra, parseJson(shot.extra, {})), video_path: result.path };
+      if (spokenText || dialogueAudio) {
+        nextExtra.voiceAudio = {
+          spokenText, dialogueAudio: dialogueAudio || '',
+          mode: voiceUsage.dialogueMode, bgMixMode: voiceUsage.bgMixMode,
+          h3AudioRef: Boolean(dialogueAudio && voiceUsage.h3AudioRef && result.audioRefInput?.applied),
+          audioRefUploaded: result.audioRefInput?.uploaded || '',
+          updated_at: now(),
+        };
+      }
       if (tailFrame) {
         nextExtra.tail_frame = tailFrame;
         nextExtra.tail_frame_video = result.path;

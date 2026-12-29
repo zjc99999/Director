@@ -101,6 +101,7 @@ export const api = {
   upsertProvider: (section, provider) => http.post('/platform/settings/providers', { section, provider }).then(r => r.data),
   deleteProvider: (section, id) => http.delete(`/platform/settings/providers/${section}/${id}`).then(r => r.data),
   setDefault: (section, value) => http.post('/platform/settings/default', { section, value }).then(r => r.data),
+  saveVoiceUsage: (patch) => http.post('/platform/settings/voice-usage', patch || {}).then(r => r.data),
   importWorkflow: (section, data) => http.post('/platform/settings/workflows/import', { section, ...data }).then(r => r.data),
   importVoiceCloneWorkflow: () => http.post('/platform/settings/workflows/import-voice-clone', {}).then(r => r.data),
   saveWorkflow: (section, id, patch) => http.post(`/platform/settings/workflows/${section}/${id}`, patch).then(r => r.data),
