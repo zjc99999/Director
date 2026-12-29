@@ -125,13 +125,13 @@
           <input type="checkbox" v-model="useTransitions" />
           <span>启用分镜转场</span>
         </label>
-        <span class="dm-muted">按各镜「转场」字段合成：淡化 / 淡黑 / 淡白、左/右/上/下划像、左/右/上/下滑动、圆形展开/收拢、像素化、径向；其余非空文本按淡化处理。分镜里填写了「转场秒」的镜头优先使用该时长</span>
+        <span class="dm-muted">平滑优先模式下，未指定转场的相邻镜头会自动补 0.4 秒短淡化以柔化衔接。按各镜「转场」字段合成：硬切 / 切 = 无转场，叠化、黑场、白场、左/右/上/下划像、滑动、圆形展开/收拢、像素化、径向；其余非空文本按淡化处理。分镜里填写了「转场秒」的镜头优先使用该时长</span>
       </div>
       <div class="dm-cut-export__options">
         <span class="dm-muted">默认转场时长</span>
         <el-input-number v-model="transitionDuration" :min="0.1" :max="1.5" :step="0.1" :precision="1"
           :disabled="!useTransitions" size="small" style="width:110px" />
-        <span class="dm-muted">秒。仅用于未填写「转场秒」的镜头；每个转场自动限制在前/后镜时长的一半以内，且不超过 1.5 秒；转场会缩短成片总时长；关闭后全部硬切</span>
+        <span class="dm-muted">秒。仅用于未填写「转场秒」或自动补短淡化的镜头；每个转场自动限制在前/后镜时长的一半以内，且不超过 1.5 秒；转场会缩短成片总时长；关闭后全部硬切</span>
       </div>
       <div class="dm-cut-export__tools">
         <el-button size="small" @click="pickReady">勾选已有视频</el-button>
@@ -190,7 +190,7 @@ const picked = ref([]);
 const speed = ref(1);
 const loop = ref(false);
 const useTransitions = ref(true);
-const transitionDuration = ref(0.4);
+const transitionDuration = ref(0.6);
 let exportController = null;
 
 const fps = computed(() => Number(project.value?.fps) || 24);

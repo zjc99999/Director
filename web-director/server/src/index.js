@@ -20,6 +20,7 @@ import { LLM_PRESETS, presetsForSection } from '../../web/src/common/providerPre
 import { browseDirectories, createDirectory, openInExplorer } from './system.js';
 import { extractScriptText, scriptStats } from './script-text.js';
 import * as kf from './keyframes.js';
+import * as continuity from './continuity.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '../../web');
@@ -458,7 +459,7 @@ app.get('/api/projects/:id/keyframes', async (req, reply) => {
   const boundaries = kf.summarizeBoundaries(studio, req.query?.episode_id || '', req.params.id);
   return {
     boundaries, count: boundaries.length, ready: boundaries.filter(b => b.ready).length,
-    defaults: { threshold: kf.DEFAULT_CONSISTENCY_THRESHOLD, retries: kf.DEFAULT_CONSISTENCY_RETRIES },
+    defaults: { threshold: kf.DEFAULT_CONSISTENCY_THRESHOLD, retries: kf.DEFAULT_CONSISTENCY_RETRIES, continuity: continuity.getProjectContinuityConfig(req.params.id) },
   };
 });
 app.post('/api/projects/:id/keyframes/generate', async (req, reply) => {
@@ -485,6 +486,45 @@ app.post('/api/projects/:id/keyframes/generate', async (req, reply) => {
     skipped_boundaries: skipped,
     boundaries: preview.map(x => ({ ...x, status: x.ready && !force ? 'ready' : 'queued' })),
   });
+});
+// ---- 通用平滑过渡配置 / 接缝评估 / 一键平滑优化 ----
+app.get('/api/projects/:id/continuity-config', async (req, reply) => {
+  const p = get('SELECT id FROM dm_projects WHERE id=?', [req.params.id]);
+  if (!p) return bad(reply, 'project not found', 404);
+  return { config: continuity.getProjectContinuityConfig(req.params.id), presets: continuity.CONTINUITY_PRESETS };
+});
+app.put('/api/projects/:id/continuity-config', async (req, reply) => {
+  try {
+    return { config: continuity.setProjectContinuityConfig(req.params.id, req.body || {}) };
+  } catch (e) { return bad(reply, String(e.message || e).slice(0, 240), 400); }
+});
+app.post('/api/projects/:id/continuity/assess', async (req, reply) => {
+  const studio = act.loadStudio(req.params.id);
+  if (!studio) return bad(reply, 'project not found', 404);
+  const episodeId = String(req.body?.episode_id || '');
+  const scoped = episodeId ? { ...studio, shots: studio.shots.filter(s => s.episode_id === episodeId) } : studio;
+  return continuity.collectSeamAssessment(scoped, req.params.id);
+});
+app.post('/api/projects/:id/continuity/optimize', async (req, reply) => {
+  const studio = act.loadStudio(req.params.id);
+  if (!studio) return bad(reply, 'project not found', 404);
+  const episodeId = String(req.body?.episode_id || '');
+  const shots = (studio.shots || []).filter(s => (!episodeId || s.episode_id === episodeId)
+    && (s.extra?.video_path || s.video_path));
+  const needsSmoothing = (s) => {
+    const c = s.extra?.continuity_check;
+    if (!c) return false;
+    return c.status === 'fail' || c.smoothness?.passed === false
+      || (c.smoothness_score != null && Number(c.smoothness_score) < 0.8)
+      || (c.seam_mode === 'strict' && (c.head_similarity ?? 1) < 0.8);
+  };
+  const targets = shots.filter(needsSmoothing).sort((a, b) => Number(a.number) - Number(b.number));
+  if (!targets.length) return reply.code(201).send({ ok: true, queued: 0, selected: [], task_ids: [] });
+  const tasks = targets.map(s => queue.enqueueTask({
+    kind: 'shot_video', project_id: req.params.id, episode_id: s.episode_id, shot_id: s.id,
+    params: { shot_id: s.id },
+  }));
+  return reply.code(201).send({ ok: true, queued: tasks.length, selected: targets.map(s => s.id), task_ids: tasks.map(t => t.id) });
 });
 app.post('/api/shots/:id/continuity/check', async (req, reply) => {
   try { return { ok: true, ...(await kf.recheckShotContinuity(req.params.id)) }; }

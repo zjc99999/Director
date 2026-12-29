@@ -290,7 +290,7 @@ test('P2 接口：边界关键帧预生成、幂等复用与媒体访问', async
 test('P2 闭环：首次一致性未达标自动重试，保留最佳候选并写回通过报告', { timeout: 120000 }, async () => {
   const queued = await api('POST', '/api/batches', {
     kind: 'shot_video', project_id: state.projectId, episode_id: state.episodeId,
-    shot_ids: [state.shots.B.id], consistency_threshold: 0.72, max_retries: 1,
+    shot_ids: [state.shots.B.id], consistency_threshold: 0.72, max_retries: 1, seam_mode: 'strict',
   });
   assert.equal(queued.status, 201, queued.text);
   assert.equal(queued.data.kind, 'shot_video');
@@ -354,7 +354,7 @@ test('P2 闭环：首次一致性未达标自动重试，保留最佳候选并�
 test('P2 闭环：重试仍不达标保留成片，人工确认后可持久化接受', { timeout: 120000 }, async () => {
   const queued = await api('POST', '/api/batches', {
     kind: 'shot_video', project_id: state.projectId, episode_id: state.episodeId,
-    shot_ids: [state.shots.C.id], consistency_threshold: 0.72, max_retries: 0,
+    shot_ids: [state.shots.C.id], consistency_threshold: 0.72, max_retries: 0, seam_mode: 'strict',
   });
   assert.equal(queued.status, 201, queued.text);
   let batch = queued.data;

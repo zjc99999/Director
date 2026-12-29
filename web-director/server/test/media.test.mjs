@@ -325,6 +325,45 @@ test('ComfyUI H3 fl2va：把尾帧重复成 22 帧 guide clip 锚在片尾，避
   }
 });
 
+test('ComfyUI H3：h3TailGuideFrames 可缩短或关闭尾帧 guide，避免降级模式仍硬钉尾帧', async () => {
+  const mock = await startComfyVideoMock({ tailGuide: true });
+  try {
+    const realWorkflow = JSON.parse(fs.readFileSync(new URL('../../workflows/minimax-h3-trisample-1224.api.json', import.meta.url), 'utf8'));
+    fs.writeFileSync(path.join(wfDir, 'h3-1224-guide2.json'), JSON.stringify(realWorkflow));
+    const active = {
+      provider: { id: 'comfy-local', name: 'ComfyUI 本机', kind: 'comfyui', baseUrl: mock.base },
+      workflow: {
+        id: 'h3-1224-guide2', name: 'minimax h3-三采-1224', file: 'h3-1224-guide2.json', candidates: [],
+        parameters: [
+          { id: '277:seed:seed_seed', name: 'KSampler_seed', label: 'seed', nodeId: '277', inputKey: 'seed', auto: true, random: true },
+        ],
+      },
+    };
+    const out = await media.comfyGenerateVideo('降级测试', {
+      active, projectId: 'prj_guide2', firstFrame: firstJpg, lastFrame: lastJpg,
+      duration: 2, seed: 7, shotId: 'shot-guide2', maxPoll: 2, h3TailGuideFrames: 0,
+    });
+    const prompt = mock.state.captured.prompt;
+    const h3 = JSON.parse(prompt['592'].inputs.h3_data);
+    assert.equal(h3.mode, 'fl2va');
+    assert.deepEqual(h3.slots.last, { file: 'uploaded-2.jpg' }, '关闭 guide 时应使用单帧尾槽位');
+    assert.equal(Object.values(prompt).some(n => n.class_type === 'MiniMaxH3AddGuide'), false, '关闭 guide 后不应注入 guide 节点');
+    assert.equal(out.frameInput.tailGuide, undefined);
+
+    await media.comfyGenerateVideo('短 guide 测试', {
+      active, projectId: 'prj_guide2', firstFrame: firstJpg, lastFrame: lastJpg,
+      duration: 2, seed: 8, shotId: 'shot-guide2', maxPoll: 2, h3TailGuideFrames: 5,
+    });
+    const prompt2 = mock.state.captured.prompt;
+    const [guideId, guide] = Object.entries(prompt2).find(([, node]) => node.class_type === 'MiniMaxH3AddGuide');
+    assert.equal(guide.inputs.frame_idx, -5);
+    assert.equal(prompt2[guide.inputs.image[0]].inputs.amount, 5);
+    assert.deepEqual(prompt2['277'].inputs.positive, [guideId, 0]);
+  } finally {
+    await mock.close();
+  }
+});
+
 test('ComfyUI H3：模型无 fl2va 权重时明确跳过首尾帧，不假装已注入', async () => {
   const mock = await startComfyVideoMock();
   try {

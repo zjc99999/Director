@@ -29,23 +29,31 @@
     </div>
     <div class="dm-board-tip dm-muted">
       连续镜头：开启「接上一镜」后，可先点「生成边界关键帧」预生成两镜共用的衔接画面（不依赖上一镜是否已出片）。
-      生成视频时，入镜首帧优先使用入镜边界关键帧、出镜尾帧使用出镜边界关键帧，并自动校验成片首尾与关键帧的相似度；未达阈值会自动重试（每次重试使用新种子），
-      仍不达标时保留相似度最高的候选成片，可在镜头卡片中重新校验或人工确认接受。边界关键帧不可用时自动回退到上一镜成片尾帧 / 手动首尾帧。
+       生成视频时自动评估首尾边界图的构图兼容度：兼容则双端锚定，跨度过大则自动降级为「只接上一镜成片尾帧」，避免硬凑两端导致跳变；
+       同时检测镜头内中途跳变与拼图伪影，失败时换种子重试并逐级降级，最终保留得分最高的一次。边界关键帧不可用时回退到上一镜成片尾帧 / 手动首尾帧。
     </div>
 
     <div class="dm-p2-bar">
-      <b>连续性校验</b>
+      <b>平滑过渡</b>
       <el-tag size="small" :type="keyframes.count && keyframes.ready >= keyframes.count ? 'success' : 'info'" effect="plain">
         边界关键帧 {{ keyframes.ready }} / {{ keyframes.count }}
       </el-tag>
       <el-button size="small" type="primary" plain :disabled="!keyframes.count || keyframeBusy" :loading="keyframeBusy" @click="generateKeyframes">
         生成边界关键帧
       </el-button>
+      <el-tooltip :content="continuityHint" placement="top">
+        <el-select v-model="continuityPreset" size="small" style="width:130px" :disabled="!project" @change="applyContinuityPreset">
+          <el-option v-for="p in continuityPresets" :key="p.key" :label="p.label" :value="p.key" />
+        </el-select>
+      </el-tooltip>
+      <el-button size="small" type="warning" plain :disabled="!project || autoOptimizeBusy" :loading="autoOptimizeBusy" @click="optimizeContinuity">
+        自动优化不平滑镜头
+      </el-button>
       <span class="dm-muted">相似度阈值</span>
       <el-input-number v-model="consistencyThreshold" :min="0.1" :max="0.99" :step="0.01" :precision="2" size="small" controls-position="right" style="width:100px" />
       <span class="dm-muted">自动重试</span>
       <el-input-number v-model="maxRetries" :min="0" :max="4" :step="1" :precision="0" size="small" controls-position="right" style="width:88px" />
-      <span class="dm-muted">次（0 表示不重试，单镜最多生成 5 次）；相似度阈值越低越宽松</span>
+      <span class="dm-muted">次；阈值越低越宽松，重试时自动降级衔接模式</span>
     </div>
 
     <div v-if="!episodeId" class="dm-empty">请先在大纲阶段建立分集</div>
@@ -92,7 +100,11 @@
             <el-input v-model="s.setup.soundscape" size="small" placeholder="整体声景" style="margin-top:6px" @blur="save(s)" />
             <div class="dm-shot__meta">
               <span class="dm-muted">转场</span>
-              <el-input v-model="s.transition" size="small" style="width:90px" @blur="save(s)" />
+              <el-tooltip content="可直接选择或自由输入；「硬切」/「切」为无转场，留空按导出弹窗默认转场时长处理" placement="top">
+                <el-select v-model="s.transition" filterable allow-create default-first-option clearable size="small" style="width:104px" placeholder="硬切" @change="save(s)">
+                  <el-option v-for="t in transitionOptions" :key="t" :label="t" :value="t" />
+                </el-select>
+              </el-tooltip>
               <span class="dm-muted">转场秒</span>
               <el-tooltip content="本镜作为转场终点时使用的时长（秒）；留空沿用成片导出弹窗里的默认转场时长，最大 1.5 秒且不超过相邻镜头时长的一半" placement="top">
                 <el-input-number v-model="s.setup.transitionSec" :min="0.1" :max="1.5" :step="0.1" :precision="1" size="small" controls-position="right" placeholder="默认" style="width:92px" @change="save(s)" />
@@ -286,6 +298,16 @@ const checkBusy = ref({});
 const acceptBusy = ref({});
 const consistencyThreshold = ref(0.72);
 const maxRetries = ref(2);
+const continuityPreset = ref('smooth');
+const autoOptimizeBusy = ref(false);
+const continuityPresets = [
+  { key: 'smooth', label: '平滑优先', hint: '默认：自动评估首尾边界兼容度，跨度过大降级为单端链拍；检测中途跳变、自动重试，导出时自动补短淡化。' },
+  { key: 'strict', label: '严格双端', hint: '尽量同时锚定首尾边界与 22 帧尾帧 guide，适合镜内动作跨度小、构图高度一致的镜头。' },
+  { key: 'chain', label: '只接上一镜', hint: '始终只锚定上一镜成片尾帧，不钉尾帧，靠下一镜顺势承接。' },
+  { key: 'free', label: '自由创作', hint: '不注入首尾帧、不自动重试；适合空镜或独立镜头。' },
+  { key: 'custom', label: '自定义', hint: '按当前阈值与重试次数执行，模式仍为自动评估。' },
+];
+const continuityHint = computed(() => continuityPresets.find(p => p.key === continuityPreset.value)?.hint || '');
 let p2PrefsProject = '';
 
 const modes = [
@@ -295,6 +317,7 @@ const modes = [
   { key: 'r2v', label: '参考生视频' },
 ];
 const sizes = ['远景', '全景', '中景', '近景', '特写', '大特写'];
+const transitionOptions = ['硬切', '切', '叠化', '黑场', '白场', '左划像', '右划像', '上划像', '下划像', '左滑动', '右滑动', '圆形展开', '圆形收拢', '像素化', '径向'];
 const cameras = ['Static Shot', 'Pan', 'Tilt', 'Dolly In', 'Dolly Out', 'Tracking', 'Handheld', 'Crane'];
 const h3Fields = [
   { key: 'subject_definitions', label: '① 主体定义', ph: '人物、外貌、服装、场景、关键道具' },
@@ -407,12 +430,15 @@ function previewBoundary(b) {
   mediaPreviewOpen.value = true;
 }
 
+const SEAM_MODE_LABELS = { strict: '双端锚定', chain: '链拍衔接', free: '自由生成', auto: '自动' };
 function checkState(s) {
   const c = s.extra?.continuity_check;
   if (!c) return null;
-  if (c.status === 'pass') return { type: 'success', label: `边界一致通过${c.score != null ? ` · ${c.score}` : ''}` };
+  const mode = SEAM_MODE_LABELS[c.seam_mode] || c.seam_mode || '';
+  const smooth = c.smoothness_score != null ? ` · 平滑度 ${c.smoothness_score}` : '';
+  if (c.status === 'pass') return { type: 'success', label: `${mode || '边界'}通过${c.score != null ? ` · ${c.score}` : ''}${smooth}` };
   if (c.status === 'accepted') return { type: 'success', label: '人工已接受成片' };
-  if (c.status === 'fail') return { type: 'danger', label: `边界一致性未达标${c.score != null ? ` · ${c.score}` : ''}` };
+  if (c.status === 'fail') return { type: 'danger', label: `${mode || '边界'}未达标${c.score != null ? ` · ${c.score}` : ''}${smooth}` };
   if (c.status === 'error') return { type: 'warning', label: '一致性校验异常' };
   return null;
 }
@@ -424,37 +450,97 @@ function continuityCheckText(s) {
   const at = c.attempts ? `；共生成 ${c.attempts}${c.max_attempts ? `/${c.max_attempts}` : ''} 次${c.auto_retried ? '（含自动重试）' : ''}` : '';
   const targets = Array.isArray(c.targets) && c.targets.length
     ? `；校验目标：${c.targets.map(t => `${t.role === 'head' ? '入镜' : t.role === 'tail_pre' ? '出镜前' : '出镜'}${t.similarity != null ? ` ${t.similarity}` : ''}`).join('、')}` : '';
-  if (c.status === 'pass') return `通过：${sc} ≥ ${th}${at}${targets}。`;
-  if (c.status === 'accepted') return `人工已确认接受本次成片（原校验 ${sc}，${th}）${at}；人工确认仅记录决策，不会改动成片文件。`;
-  if (c.status === 'fail') return `未达标：${sc} < ${th}${at}${targets}。已保留本次得分最高的候选成片；可重新校验，或经人工确认后接受本次成片。`;
-  if (c.status === 'error') return `校验过程异常（${c.reason || 'compare_failed'}）${at}。成片已保留，可重新校验。`;
+  const mode = c.seam_mode ? `；衔接模式：${SEAM_MODE_LABELS[c.seam_mode] || c.seam_mode}${c.downgraded ? '（自动降级）' : ''}` : '';
+  const smooth = c.smoothness ? `；过程平滑度 ${c.smoothness.score ?? '—'}${c.smoothness.jump_at ? `（检测到跳变 ${c.smoothness.jump_at.from}→${c.smoothness.jump_at.to}）` : ''}${c.smoothness.splits?.length ? '（检测到分屏伪影）' : ''}` : '';
+  const reason = c.reason && c.reason !== 'ok' ? `（${c.reason}）` : '';
+  if (c.status === 'pass') return `通过：${sc} ≥ ${th}${at}${targets}${mode}${smooth}。`;
+  if (c.status === 'accepted') return `人工已确认接受本次成片（原校验 ${sc}，${th}）${at}${mode}${smooth}；人工确认仅记录决策，不会改动成片文件。`;
+  if (c.status === 'fail') return `未达标${reason}：${sc} < ${th}${at}${targets}${mode}${smooth}。已保留本次得分最高的候选成片；可重新校验，或经人工确认后接受本次成片。`;
+  if (c.status === 'error') return `校验过程异常（${c.reason || 'compare_failed'}）${at}${mode}${smooth}。成片已保留，可重新校验。`;
   return '';
 }
 
 function p2StorageKey() { return 'director.consistency.' + (project.value?.id || 'default'); }
 function loadConsistencyPrefs() {
   const d = keyframes.value.defaults || {};
+  const c = d.continuity || {};
+  const preset = c.preset || 'smooth';
+  continuityPreset.value = continuityPresets.some(p => p.key === preset) ? preset : 'smooth';
+  consistencyThreshold.value = Number.isFinite(Number(c.threshold)) ? Number(c.threshold) : (Number(d.threshold) || 0.72);
+  maxRetries.value = Number.isFinite(Number(c.retries)) ? Number(c.retries) : (Number.isFinite(Number(d.retries)) ? Number(d.retries) : 2);
+  p2PrefsProject = project.value?.id || '';
   try {
     const raw = localStorage.getItem(p2StorageKey());
     if (raw) {
       const p = JSON.parse(raw);
-      if (Number.isFinite(Number(p.threshold))) consistencyThreshold.value = Math.min(0.99, Math.max(0.1, Number(p.threshold)));
-      if (Number.isFinite(Number(p.retries))) maxRetries.value = Math.min(4, Math.max(0, Math.round(Number(p.retries))));
-      return;
+      // 项目级服务端配置优先；仅当服务端尚无 continuity 字段时沿用本地旧偏好。
+      if (!c.preset && !d.continuity) {
+        if (Number.isFinite(Number(p.threshold))) consistencyThreshold.value = Math.min(0.99, Math.max(0.1, Number(p.threshold)));
+        if (Number.isFinite(Number(p.retries))) maxRetries.value = Math.min(4, Math.max(0, Math.round(Number(p.retries))));
+        if (p.seamMode) continuityPreset.value = continuityPresets.some(x => x.key === p.seamMode) ? p.seamMode : 'smooth';
+      }
     }
   } catch {}
-  consistencyThreshold.value = Number(d.threshold) || 0.72;
-  maxRetries.value = Number.isFinite(Number(d.retries)) ? Number(d.retries) : 2;
 }
 function saveConsistencyPrefs() {
+  const pid = project.value?.id;
+  if (!pid || p2PrefsProject !== pid) return;
   try {
     localStorage.setItem(p2StorageKey(), JSON.stringify({
       threshold: Math.min(0.99, Math.max(0.1, Number(consistencyThreshold.value) || 0.72)),
       retries: Math.min(4, Math.max(0, Math.round(Number(maxRetries.value) || 0))),
+      seamMode: continuityPreset.value,
     }));
   } catch {}
 }
-watch([consistencyThreshold, maxRetries], saveConsistencyPrefs);
+async function saveContinuityConfig(patch) {
+  const pid = project.value?.id;
+  if (!pid) return;
+  try {
+    const r = await api.put(`/api/projects/${pid}/continuity-config`, patch);
+    const c = r.config || {};
+    if (c.preset && continuityPresets.some(p => p.key === c.preset)) continuityPreset.value = c.preset;
+  } catch (e) {
+    ElMessage.warning('保存平滑过渡配置失败：' + (e.response?.data?.error || e.message));
+  }
+}
+async function applyContinuityPreset(preset) {
+  await saveContinuityConfig({ preset });
+}
+watch([consistencyThreshold, maxRetries], () => {
+  saveConsistencyPrefs();
+  saveContinuityConfig({
+    threshold: Math.min(0.99, Math.max(0.1, Number(consistencyThreshold.value) || 0.72)),
+    retries: Math.min(4, Math.max(0, Math.round(Number(maxRetries.value) || 0))),
+  });
+});
+
+async function optimizeContinuity() {
+  if (!project.value || autoOptimizeBusy.value) return;
+  autoOptimizeBusy.value = true;
+  startProgress({ label: '自动优化不平滑镜头', phase: '正在检测需要重生成的镜头…' });
+  try {
+    const r = await api.post(`/api/projects/${project.value.id}/continuity/optimize`, {
+      episode_id: episodeId.value || undefined,
+      threshold: Math.min(0.99, Math.max(0.1, Number(consistencyThreshold.value) || 0.72)),
+    });
+    if (!r.task_ids?.length) {
+      ElMessage.info(r.reason || '未检测到需要优化的镜头（当前成片均已通过平滑校验）');
+      return;
+    }
+    ElMessage.info(`已自动重新入队 ${r.task_ids.length} 个镜头（不覆盖其它镜头）`);
+    await waitTasks(r.task_ids, project.value.id, '自动优化');
+    await load();
+    if (project.value) await store.openProject(project.value.id);
+    loadKeyframes();
+    ElMessage.success('不平滑镜头已重新生成');
+  } catch (e) {
+    ElMessage.error('自动优化失败：' + (e.response?.data?.error || e.message));
+  } finally {
+    autoOptimizeBusy.value = false;
+    stopProgress();
+  }
+}
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 async function waitTasks(ids, pid, label) {

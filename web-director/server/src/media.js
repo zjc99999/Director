@@ -255,8 +255,9 @@ function workflowSupportsH3Fl2va(workflow) {
 }
 
 const compatibleGuideFrames = (frames = 22) => {
-  let n = Math.floor(Number(frames) || 22);
-  if (n < 5) return 0;
+  const raw = Number(frames);
+  if (!Number.isFinite(raw) || raw < 5) return 0;
+  let n = Math.floor(raw);
   while (n % 17 !== 5) n--;
   return n >= 5 ? n : 0;
 };
@@ -1074,7 +1075,8 @@ export function parseTransition(raw) {
   const text = String(raw || '').trim();
   if (!text) return { kind: 'cut', duration: 0, raw: text };
   const t = text.toLowerCase();
-  if (/硬切|直切|跳切|切至|切到|直接切换|无转场|^cut$|^none$|^无$/.test(t)) return { kind: 'cut', duration: 0, raw: text };
+  // 单字「切」是 Agent 拆镜最常见的转场写法，必须识别为硬切，不能回退成淡化。
+  if (/硬切|直切|跳切|切至|切到|直接切换|无转场|^切$|^cut$|^none$|^无$/.test(t)) return { kind: 'cut', duration: 0, raw: text };
   const rules = [
     [/黑场|黑屏|渐黑|fadeblack|dip[_\s-]?to[_\s-]?black|dip[_\s-]?black/, 'fadeblack'],
     [/白场|白屏|闪白|fadewhite/, 'fadewhite'],
@@ -1099,14 +1101,37 @@ export function parseTransition(raw) {
   return { kind: 'fade', duration: 0, raw: text, fallback: true };
 }
 
-/** 计算每个镜头的入点转场（第一个镜头以及与上一镜的切换始终为 cut）。 */
+/**
+ * 计算每个镜头的入点转场（第一个镜头始终为 cut）。
+ * autoTransition: 对原本硬切、但上一镜/本镜连续性校验存在残留跳变的接缝，
+ * 自动补一段短淡化（0.25s）掩盖接缝；已显式指定转场的镜头不受影响。
+ */
 export function transitionPlan(shots, opts = {}) {
   const list = Array.isArray(shots) ? shots : [];
   const defaultDur = Number(opts.transitionDuration ?? 0.4);
+  const autoOn = opts.autoTransition !== false && opts.useTransitions !== false;
+  const autoDur = Math.max(0.1, Math.min(0.4, Number(opts.autoTransitionDuration) || 0.25));
   return list.map((s, i) => {
     if (i === 0 || opts.useTransitions === false) return { kind: 'cut', duration: 0, raw: String(s?.transition || '') };
     const parsed = parseTransition(s?.transition);
-    if (parsed.kind === 'cut') return { ...parsed };
+    if (parsed.kind === 'cut') {
+      const check = s?.extra?.continuity_check || s?.extra?.videoGen?.continuity_check || null;
+      const seam = s?.extra?.continuity || null;
+      const lowSmooth = check?.smoothness?.passed === false
+        || (check?.smoothness_score != null && Number(check.smoothness_score) < 0.8);
+      const weakBoundary = check?.status && check.status !== 'pass' && check.status !== 'skipped';
+      const roughSeam = seam?.seam_mode === 'chain' && check?.head_similarity != null && Number(check.head_similarity) < 0.8;
+      if (autoOn && (lowSmooth || weakBoundary || roughSeam)) {
+        const prevDur = clipDuration(list[i - 1]);
+        const curDur = clipDuration(s);
+        const dur = Math.min(autoDur, prevDur / 2, curDur / 2);
+        if (dur >= 0.1) {
+          const plan = { kind: 'fade', duration: Number(dur.toFixed(3)), raw: parsed.raw, auto: true, reason: 'seam_smoothness' };
+          return plan;
+        }
+      }
+      return { ...parsed };
+    }
     const prevDur = clipDuration(list[i - 1]);
     const curDur = clipDuration(s);
     const custom = Number(s?.setup?.transitionSec ?? s?.transition_sec ?? 0);
@@ -1210,6 +1235,7 @@ export async function ffmpegAssemble(studio, opts = {}) {
   return {
     path: relPath(outAbs, projectId), url: mediaUrl(relPath(outAbs, projectId)), shots: shots.length,
     transitions: plans.slice(1).filter(p => p.kind !== 'cut').map(p => ({ kind: p.kind, duration: p.duration })),
+    auto_transitions: plans.slice(1).filter(p => p.auto).map(p => ({ duration: p.duration, reason: p.reason })),
     duration_sec: Number(totalSec.toFixed(3)),
   };
 }

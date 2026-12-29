@@ -183,6 +183,7 @@ export function startBatch(input = {}) {
       shotIds: wantIds,
       consistencyThreshold: input.consistency_threshold ?? input.consistencyThreshold ?? '',
       maxRetries: input.max_retries ?? input.maxRetries ?? '',
+      seamMode: input.seam_mode ?? input.seamMode ?? '',
     };
   }
   batches.set(id, b);
@@ -385,6 +386,7 @@ async function runTaskBatch(b) {
           endFrame: toFrame(s.end_image || extra.end_image || ''),
           ...(b.consistencyThreshold !== '' && b.consistencyThreshold !== undefined ? { consistency_threshold: b.consistencyThreshold } : {}),
           ...(b.maxRetries !== '' && b.maxRetries !== undefined ? { max_retries: b.maxRetries } : {}),
+          ...(b.seamMode !== '' && b.seamMode !== undefined ? { seam_mode: b.seamMode } : {}),
           batch_id: b.id, batch_item_index: i,
         };
         input = { kind: 'shot_video', project_id: b.projectId, episode_id: s.episode_id || '', shot_id: it.id, params };
