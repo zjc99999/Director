@@ -15,8 +15,8 @@
 | AI Agent | 46 个创作技能（选题、大纲、剧本、角色/场景/道具/站位/音频提示词、分镜、H3/Muse 提示词等）、多会话、常用指令、结构化提案（JSON 预览、采用/拒绝后落库） |
 | 多模型引擎 | 本地模板引擎（离线可用）与 OpenAI 兼容 LLM 引擎自动切换、多服务商预设/自定义、连接测试与在线模型列表 |
 | 资产库 | 角色 / 场景 / 道具 / 站位 / 音频 / 视频 / 参考图；信息与提示词生成、参考图批量生成、音色合成、音频库、历史版本恢复、锁定定妆 |
-| 分镜与导演包 | 单集/多集分镜管理、镜头设定与提示词编辑、设定/提示词历史、加镜/合并/删除、批量生成提示词与视频、导演包导出/预览/下载 |
-| 成片 | 逐镜预览播放、时间轴定位、逐帧/变速/循环控制、勾选已有视频分镜导出 H.264 MP4、离线 HTML 成片播放器降级、导出记录管理 |
+| 分镜与导演包 | 单集/多集分镜管理、镜头设定与提示词编辑、设定/提示词历史、加镜/合并/删除、批量生成提示词与视频、镜头衔接（自动取上一镜尾帧作为本镜首帧）、首/尾帧参考与成片抽帧预览、导演包导出/预览/下载 |
+| 成片 | 逐镜预览播放、时间轴定位、逐帧/变速/循环控制、勾选已有视频分镜导出 H.264 MP4、分镜转场（淡化/擦除/滑动等，可调时长或全部硬切）、离线 HTML 成片播放器降级、导出记录管理 |
 | 异步任务 | 任务队列持久化、SSE 实时进度、进度横幅、取消任务、批量进度与逐项产出、服务重启中断恢复 |
 | 全局设置 | 通用/工作空间/Agent 设置、图片/音频/音乐/视频服务、ComfyUI 工作流导入与图编辑、Tela 本机视频服务、H3 视频 API、音色列表同步、运行状态与媒体能力探测 |
 
@@ -54,7 +54,7 @@ Director/
 │  └─ archive/
 │     └─ WebGUI解决方案.md           # 历史归档：原版逆向分析、总体方案与逐阶段演进记录
 └─ web-director/                     # 可运行的 Web Studio 工程
-   ├─ package.json                   # 根脚本：install:all / build / start / dev:server / dev:web
+   ├─ package.json                   # 根脚本：install:all / build / start / dev:server / dev:web / test
    ├─ config.example.json            # 脱敏配置示例（复制为 config.json 后填写）
    ├─ start-server.ps1               # Windows 前台/后台启动脚本（-Stop / -Port）
    ├─ start-ubuntu.sh                # Ubuntu 启动脚本（默认 Node 服务，缺依赖时回退 Python 原型）
@@ -72,7 +72,8 @@ Director/
    │  ├─ src/batch-runner.js         # 批量任务（图片/音频/提示词/视频）
    │  ├─ src/media.js                # ComfyUI / Tela / H3 / ffmpeg / 离线渲染
    │  ├─ src/platform-settings.js    # 原平台全局配置桥
-   │  └─ src/{config,system,script-text,audio-normalize,events}.js
+   │  ├─ src/{config,system,script-text,audio-normalize,events}.js
+   │  └─ test/                       # node:test 自动化测试（转场/合成/首尾帧注入）
    └─ web/                           # Vue 3 前端
       ├─ src/views/                  # Home / Topic / Outline / Script / Assets / Board / Pack / Cut …
       ├─ src/components/             # StageAgentDock、批量进度、服务配置、工作流编辑器等
@@ -134,7 +135,16 @@ npm run dev:web
 
 开发时访问 <http://127.0.0.1:5173>。修改前端后生产运行需重新执行 `npm run build`。
 
-### 5. Windows 后台服务脚本
+### 5. 自动化测试
+
+```powershell
+cd web-director
+npm test                             # 等价于 npm --prefix server test，即 node --test test/*.test.mjs
+```
+
+当前覆盖 `transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与注入、H3 视频首/尾帧 data URL 提交与成片下载。测试使用临时目录与本地 mock HTTP 服务，不读写真实工作区、不调用外部模型；其中合成与抽帧用例需要 PATH 中或 `DIRECTOR_FFMPEG_BIN` 指定的 ffmpeg（含 libx264/AAC）可用。
+
+### 6. Windows 后台服务脚本
 
 在仓库根目录执行：
 
@@ -147,7 +157,7 @@ director-service.bat stop       :: 停止（仅结束匹配本服务入口的 No
 
 脚本自动寻找 Node ≥ 22.5，日志位于 `web-director/service-<PORT>.log`。另可用 `web-director/start-server.ps1 [-Port 3000] [-Stop]`。
 
-### 6. Linux / Ubuntu
+### 7. Linux / Ubuntu
 
 ```bash
 cd Director/web-director
@@ -192,6 +202,7 @@ DIRECTOR_WORKSPACE="$HOME/Director/workspace" DIRECTOR_WEB_PORT=3000 DIRECTOR_BI
 
 - 当前任务队列为**进程内串行队列**（状态持久化在 `dm_tasks`），服务重启会把运行中的任务标记为失败（`服务重启中断`），需要重新提交。
 - 视频/图片/音频/成片依赖外部服务与 ffmpeg；不可用时会按功能降级（SVG 资产卡、离线分镜播放器、HTML 成片播放器、视频模型自带音频等），并在任务详情中记录原因。
+- 镜头衔接依赖上一镜已有成片：批量生成按镜号顺序入队，跨批次操作时需先确认上一镜已生成完成；上一镜无成片或抽帧失败时会回退到手动首帧，并在镜头卡片与任务详情中标注原因。ComfyUI 视频工作流需暴露首/尾帧参数才会注入，否则按工作流默认生成并给出告警。
 - 项目不包含自动化建表/迁移脚本；数据兼容性以原桌面端生成的 schema 为前提。
 - 仓库目前未附带开源许可证，公开发布前请确认授权与许可证选择。
 

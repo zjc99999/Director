@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { all, get, run, now, uid, updateRow, insertRow, parseJson, safeMediaPath, resolveMediaRoot } from './db.js';
 import { loadStudio, createTask } from './actions.js';
 import { saveAsset } from './asset-manager.js';
-import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities } from './media.js';
+import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities, extractVideoFrame, frameAsDataUrl } from './media.js';
 import { resolveActive, getPlatformSettings, listAudioChoices } from './platform-settings.js';
 
 const pending = [];
@@ -23,6 +23,12 @@ export function queueStats() {
 
 function setTask(id, fields) { return updateRow('dm_tasks', id, fields); }
 function isCancelled(id) { return cancelled.has(id); }
+function relUnderMedia(abs, projectId = '') {
+  if (!abs) return '';
+  const root = path.resolve(resolveMediaRoot(projectId), 'media');
+  const rel = path.relative(root, path.resolve(abs)).replace(/\\/g, '/');
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : '';
+}
 
 /** Exact spoken line for a shot, from dialogue or from the H3 overall_soundscape section. */
 function extractSpokenText(shot, prompt) {
@@ -226,7 +232,15 @@ async function execute(task, params) {
         seenRef.add(a.id);
         refAssets.push(a);
       }
-      const absOf = (p) => p ? (safeMediaPath(p, studio.project?.id) || (/^[A-Za-z]:[\\/]|^\//.test(p) ? p : '')) : '';
+      const projectId = studio.project?.id || '';
+      const absOf = (p) => {
+        if (!p) return '';
+        const raw = String(p).trim().replace(/^\/?api\/media\//, '');
+        if (!raw || /^https?:\/\//i.test(raw)) return '';
+        const stripped = raw.replace(/^\/?media\//, '');
+        return safeMediaPath(raw, projectId) || safeMediaPath('media/' + stripped, projectId)
+          || (path.isAbsolute(raw) && fs.existsSync(raw) ? raw : '') || '';
+      };
       const refImages = refAssets.map(a => absOf(a.image_path)).filter(Boolean);
       for (const extra of [shot.start_image, shot.end_image]) {
         const abs = absOf(extra);
@@ -244,7 +258,58 @@ async function execute(task, params) {
         ? '参考图身份锁定：' + refAssets.map((a, i) => `<Picture ${i + 1}> = ${a.type === 'character' ? '角色' : a.type === 'scene' ? '场景' : '道具'}「${a.name}」${a.extra?.identityLock || a.description ? '，' + String(a.extra?.identityLock || a.description).slice(0, 120) : ''}`).join('；') + '。'
         : '';
       const soundscapeLine = [setup.soundscape ? `声景：${setup.soundscape}` : '', shot.dialogue ? `对白：${shot.dialogue}` : ''].filter(Boolean).join('\n');
-      const fullPrompt = [refManifest, prompt, soundscapeLine].filter(Boolean).join('\n');
+
+      // —— 镜头衔接：开启“接上一镜”时，优先自动抽取上一镜成片的最后一帧，作为本镜首帧。 ——
+      const wantsLink = Boolean(shot.setup?.linkPrev ?? extra.linkPrev ?? setup.linkPrev);
+      const episodeShots = (studio.shots || []).filter(s => s.episode_id === shot.episode_id)
+        .sort((a, b) => Number(a.number) - Number(b.number));
+      const shotIndex = episodeShots.findIndex(s => s.id === shot.id);
+      const prevShot = wantsLink && shotIndex > 0 ? episodeShots[shotIndex - 1] : null;
+      const manualFirstRef = params.firstFrame || shot.start_image || '';
+      const manualFirstAbs = absOf(manualFirstRef);
+      let linkedFirstAbs = '';
+      let linkInfo = { enabled: wantsLink, status: 'off' };
+      if (wantsLink) {
+        if (!prevShot) linkInfo = { enabled: true, status: 'fallback_manual', reason: 'no_previous_shot' };
+        else {
+          const prevExtra = parseJson(prevShot.extra, {});
+          const prevVideoRef = prevExtra.video_path || prevExtra.videoGen?.slotPaths?.video || prevShot.video_path || '';
+          const prevVideoAbs = absOf(prevVideoRef);
+          if (prevVideoAbs) {
+            try {
+              const frame = await extractVideoFrame(prevVideoAbs, { which: 'last', projectId, shotId: prevShot.id });
+              if (frame) {
+                linkedFirstAbs = absOf(frame);
+                linkInfo = {
+                  enabled: true, status: 'linked', source: 'previous_tail_frame',
+                  prev_shot_id: prevShot.id, prev_shot_number: prevShot.number || '', frame_path: frame,
+                };
+                const latestPrev = get('SELECT extra FROM dm_shots WHERE id=?', [prevShot.id]);
+                const pe = parseJson(latestPrev?.extra, {});
+                run('UPDATE dm_shots SET extra=? WHERE id=?', [JSON.stringify({
+                  ...pe, tail_frame: frame, tail_frame_video: prevVideoRef, tail_frame_at: Date.now(),
+                }), prevShot.id]);
+              } else {
+                linkInfo = { enabled: true, status: 'fallback_manual', reason: 'extract_failed', prev_shot_id: prevShot.id };
+              }
+            } catch (e) {
+              linkInfo = { enabled: true, status: 'fallback_manual', reason: String(e.message || e).slice(0, 120), prev_shot_id: prevShot.id };
+            }
+          } else {
+            linkInfo = { enabled: true, status: 'fallback_manual', reason: 'previous_video_missing', prev_shot_id: prevShot.id, prev_shot_number: prevShot.number || '' };
+          }
+          if (linkedFirstAbs) check();
+        }
+      }
+      const firstFrameAbs = linkedFirstAbs || manualFirstAbs || '';
+      const lastFrameAbs = absOf(shot.end_image) || '';
+      const continuityLine = wantsLink && prevShot
+        ? (linkedFirstAbs
+          ? `镜头衔接：本镜首帧承接上一镜（第 ${prevShot.number} 镜）的结束画面，必须保持人物身份、服装、场景、道具、光线与色调一致；动作从上一镜结尾自然延续，不重复上一镜已完成的动作，禁止突然换景。`
+          : `镜头衔接：本镜需与上一镜（第 ${prevShot.number} 镜）连续，保持人物、服装、场景、光线与动作方向一致。`)
+        : '';
+      const generationPrompt = [continuityLine, prompt].filter(Boolean).join('\n');
+      const fullPrompt = [refManifest, generationPrompt, soundscapeLine].filter(Boolean).join('\n');
       let active = resolveActive('video');
       // 尊重镜头自身的视频服务选择（原版 dm_shot_setup.videoGen.choiceId）
       const choiceId = String(params.choiceId || '');
@@ -301,7 +366,7 @@ async function execute(task, params) {
           size: params.size, frames: params.frames, projectId: studio.project.id, isCancelled: check,
           // 有对白 TTS 时保留 --audio generate 的环境声，渲染后再混入精确对白
           refImages, audioFile: dialogueAudio ? undefined : (audioFile || undefined),
-          firstFrame: absOf(shot.start_image) || undefined, lastFrame: absOf(shot.end_image) || undefined,
+          firstFrame: firstFrameAbs || undefined, lastFrame: lastFrameAbs || undefined,
           onProgress: msg => setTask(task.id, { detail: msg }),
         });
         call = {
@@ -314,6 +379,7 @@ async function execute(task, params) {
         setTask(task.id, { detail: `ComfyUI 视频工作流「${active?.workflow?.name || provider.name || '默认'}」渲染镜头 ${shot.number}…` });
         result = await comfyGenerateVideo(fullPrompt, {
           provider, active, workflowValues: params.workflowValues,
+          firstFrame: firstFrameAbs || undefined, lastFrame: lastFrameAbs || undefined,
           duration, shotId: shot.id, seed: params.seed,
           projectId: studio.project.id, isCancelled: check,
           onProgress: msg => setTask(task.id, { detail: msg }),
@@ -326,8 +392,11 @@ async function execute(task, params) {
       } else {
         const cap = await probeMediaCapabilities();
         if (!cap.h3.configured) throw new Error(`H3 视频 Provider 未配置（当前平台默认视频服务：${active?.provider?.name || '未设置'}，类型 ${active?.provider?.kind || '-'}；如需 WebGUI 直出视频，可在设置→视频服务切换到本机 Tela，或填写 H3 Base URL 与 API Key）`);
-        result = await h3GenerateVideo(prompt, {
-          duration, firstFrame: params.firstFrame || undefined, projectId: studio.project.id, isCancelled: check,
+        const remoteFirst = firstFrameAbs ? frameAsDataUrl(firstFrameAbs) : '';
+        const remoteLast = lastFrameAbs ? frameAsDataUrl(lastFrameAbs) : '';
+        result = await h3GenerateVideo(generationPrompt, {
+          duration, firstFrame: remoteFirst || undefined, lastFrame: remoteLast || undefined,
+          projectId: studio.project.id, isCancelled: check,
         });
         call = {
           job_id: result.task_id, provider_id: 'h3', provider_kind: 'h3',
@@ -336,12 +405,18 @@ async function execute(task, params) {
         };
       }
       check(); // 渲染过程中若被取消，不要再把成片写入分镜与调用记录
+      const videoAbs = absOf(result.path);
       if (dialogueAudio) {
-        const videoAbs = absOf(result.path);
         if (videoAbs) {
           setTask(task.id, { detail: `正在混入镜头对白（${spokenText.slice(0, 24)}…）` });
           await mixAudioIntoVideo(videoAbs, dialogueAudio, { duration });
         }
+      }
+      // 抽取本镜尾帧（供下一镜衔接与界面预览）及首帧（供核验首尾帧注入是否生效）。
+      let tailFrame = '', headFrame = '';
+      if (videoAbs) {
+        try { tailFrame = await extractVideoFrame(videoAbs, { which: 'last', projectId, shotId: shot.id }); } catch {}
+        try { headFrame = await extractVideoFrame(videoAbs, { which: 'first', projectId, shotId: shot.id }); } catch {}
       }
       const callId = uid('vc');
       insertRow('dm_video_calls', {
@@ -352,9 +427,34 @@ async function execute(task, params) {
         file_refs: JSON.stringify([result.path]), video_path: result.path, video_url: '', dest_path: '',
         created_at: now(), submitted_at: now(), finished_at: now(),
       });
-      run(`UPDATE dm_shots SET extra=? WHERE id=?`, [JSON.stringify({ ...parseJson(shot.extra, {}), video_path: result.path }), shot.id]);
+      const latestShot = get('SELECT extra FROM dm_shots WHERE id=?', [shot.id]);
+      const nextExtra = { ...parseJson(latestShot?.extra, parseJson(shot.extra, {})), video_path: result.path };
+      if (tailFrame) {
+        nextExtra.tail_frame = tailFrame;
+        nextExtra.tail_frame_video = result.path;
+        nextExtra.tail_frame_at = Date.now();
+      }
+      if (headFrame) { nextExtra.head_frame = headFrame; nextExtra.head_frame_at = Date.now(); }
+      nextExtra.continuity = {
+        ...linkInfo, updated_at: Date.now(),
+        first_frame_path: firstFrameAbs ? relUnderMedia(firstFrameAbs, projectId) : '',
+        last_frame_path: lastFrameAbs ? relUnderMedia(lastFrameAbs, projectId) : '',
+        ...(result.frameInput ? { frame_input: result.frameInput } : {}),
+      };
+      run(`UPDATE dm_shots SET extra=? WHERE id=?`, [JSON.stringify(nextExtra), shot.id]);
       const meta = call.provider_kind === 'tela' ? `（${result.size} · ${result.frames}帧 · ${result.seconds}s）` : '';
-      return { detail: `镜头 ${shot.number} 视频生成完成${meta}：${result.path}`, output: result };
+      const linkNote = linkInfo.status === 'linked'
+        ? `，首帧接第 ${prevShot?.number} 镜尾帧`
+        : (wantsLink ? `（衔接首帧回退手动首帧：${linkInfo.reason || 'unavailable'}）` : '');
+      const frameWarn = result.frameInput
+        && ((result.frameInput.firstRequested && !result.frameInput.firstApplied)
+          || (result.frameInput.lastRequested && !result.frameInput.lastApplied))
+        ? '；当前 ComfyUI 工作流未暴露首/尾帧参数或注入不完整，已按工作流默认生成' : '';
+      const tailNote = tailFrame ? '，已抽取尾帧' : (videoAbs ? '，尾帧抽取失败' : '');
+      return {
+        detail: `镜头 ${shot.number} 视频生成完成${meta}${linkNote}${tailNote}${frameWarn}：${result.path}`,
+        output: { ...result, continuity: linkInfo, tail_frame: tailFrame, head_frame: headFrame },
+      };
     }
     case 'episode_export': {
       const cap = await probeMediaCapabilities();
@@ -367,6 +467,8 @@ async function execute(task, params) {
         const scoped = { ...studio, shots };
         const out = await ffmpegAssemble(scoped, {
           name: params.name, projectId: studio.project.id, taskId: task.id,
+          useTransitions: params.use_transitions !== false,
+          transitionDuration: params.transition_duration,
           isCancelled: () => isCancelled(task.id),
         });
         return { detail: `ffmpeg 已合成 MP4：${out.path}`, output: out };

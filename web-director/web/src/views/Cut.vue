@@ -84,16 +84,17 @@
                 </button>
               </div>
               <div v-if="current" class="dm-tl__frames">
-                <div class="dm-tl__frame" :title="`首帧 · ${current.code || '镜 ' + current.number}`">
-                  <img v-if="current.start_image" :src="mediaUrl(current.start_image)" alt="首帧" />
+                <div class="dm-tl__frame" :title="`首帧（${frameCaption(current, 'first')}）· ${current.code || '镜 ' + current.number}`">
+                  <img v-if="frameSrc(current, 'first')" :src="frameSrc(current, 'first')" alt="首帧" />
                   <span v-else>首帧</span>
                 </div>
-                <div class="dm-tl__frame" :title="`尾帧 · ${current.code || '镜 ' + current.number}`">
-                  <img v-if="current.end_image" :src="mediaUrl(current.end_image)" alt="尾帧" />
+                <div class="dm-tl__frame" :title="`尾帧（${frameCaption(current, 'last')}）· ${current.code || '镜 ' + current.number}`">
+                  <img v-if="frameSrc(current, 'last')" :src="frameSrc(current, 'last')" alt="尾帧" />
                   <span v-else>尾帧</span>
                 </div>
                 <span class="dm-muted" style="font-size:11px;align-self:center;margin-left:8px">
-                  {{ current.setup?.title || '未命名分镜' }} · {{ current.duration_sec }}s · 提示：空格播放/暂停，←/→ 逐帧
+                  {{ current.setup?.title || '未命名分镜' }} · {{ current.duration_sec }}s · 首帧：{{ frameCaption(current, 'first') }} · 尾帧：{{ frameCaption(current, 'last') }}<br />
+                  提示：空格播放/暂停，←/→ 逐帧；时间轴按分镜原时长排布，导出时再按「转场」合成
                 </span>
               </div>
             </div>
@@ -119,16 +120,31 @@
 
     <el-dialog v-model="exportOpen" title="导出成片" width="620px">
       <p class="dm-muted">勾选要导出的分镜。已有视频的分镜默认勾选，没有视频的不能勾选。</p>
+      <div class="dm-cut-export__options">
+        <label class="dm-cut-export__opt">
+          <input type="checkbox" v-model="useTransitions" />
+          <span>启用分镜转场</span>
+        </label>
+        <span class="dm-muted">按各镜「转场」字段合成：淡化 / 淡黑 / 淡白、左/右/上/下划像、左/右/上/下滑动、圆形展开/收拢、像素化、径向；其余非空文本按淡化处理</span>
+      </div>
+      <div class="dm-cut-export__options">
+        <span class="dm-muted">默认转场时长</span>
+        <el-input-number v-model="transitionDuration" :min="0.1" :max="1.5" :step="0.1" :precision="1"
+          :disabled="!useTransitions" size="small" style="width:110px" />
+        <span class="dm-muted">秒。每个转场自动限制在前/后镜时长的一半以内，且不超过 1.5 秒；转场会缩短成片总时长；关闭后全部硬切</span>
+      </div>
       <div class="dm-cut-export__tools">
         <el-button size="small" @click="pickReady">勾选已有视频</el-button>
         <el-button size="small" @click="picked = []">清空</el-button>
         <span class="dm-muted">已选 {{ picked.length }} 镜 · {{ fmtClock(pickedSec) }}</span>
+        <span v-if="useTransitions" class="dm-muted">· 转场后约 {{ fmtClock(exportSec) }}</span>
       </div>
       <div class="dm-cut-export__list">
         <label v-for="c in clips" :key="c.id" :class="{ 'is-off': !c.video_url, 'is-on': picked.includes(c.id) }">
           <input type="checkbox" :checked="picked.includes(c.id)" :disabled="!c.video_url" @change="e => togglePick(c.id, e.target.checked)" />
           <b>{{ c.code || '镜 ' + c.number }}</b>
           <span>{{ c.setup?.title || '未命名分镜' }}</span>
+          <span class="dm-cut-export__tr">转场：{{ transitionLabel(c.transition) }}</span>
           <em>{{ c.video_url ? '已有视频' : '还没有视频' }}</em>
         </label>
       </div>
@@ -173,6 +189,8 @@ const aborting = ref(false);
 const picked = ref([]);
 const speed = ref(1);
 const loop = ref(false);
+const useTransitions = ref(true);
+const transitionDuration = ref(0.4);
 let exportController = null;
 
 const fps = computed(() => Number(project.value?.fps) || 24);
@@ -196,14 +214,94 @@ const current = computed(() => clips.value.find(c => currentId.value === c.id) |
 const currentId = ref('');
 const currentUrl = computed(() => current.value?.video_url || '');
 const pickedSec = computed(() => clips.value.filter(c => picked.value.includes(c.id)).reduce((n, c) => n + dur(c), 0));
+// 与后端 media.js 的 transitionPlan / ffmpegAssemble 保持一致，仅用于导出弹窗中的时长预估。
+const pickedClips = computed(() => clips.value.filter(c => picked.value.includes(c.id)));
+function transitionKind(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return 'cut';
+  if (/硬切|直切|跳切|切至|切到|直接切换|无转场|^cut$|^none$|^无$/.test(s)) return 'cut';
+  // 规则顺序与 server/src/media.js parseTransition 保持一致，导出弹窗的时长预估才准确。
+  const rules = [
+    [/黑场|黑屏|渐黑|fadeblack|dip[_\s-]?to[_\s-]?black|dip[_\s-]?black/, 'fadeblack'],
+    [/白场|白屏|闪白|fadewhite/, 'fadewhite'],
+    [/向右擦除|右擦|wipe[_\s-]?right/, 'wiperight'],
+    [/向左擦除|左擦|wipe[_\s-]?left/, 'wipeleft'],
+    [/向上擦除|上擦|wipe[_\s-]?up/, 'wipeup'],
+    [/向下擦除|下擦|wipe[_\s-]?down/, 'wipedown'],
+    [/向左滑动|左滑|slide[_\s-]?left/, 'slideleft'],
+    [/向右滑动|右滑|slide[_\s-]?right/, 'slideright'],
+    [/向上滑动|上滑|slide[_\s-]?up/, 'slideup'],
+    [/向下滑动|下滑|slide[_\s-]?down/, 'slidedown'],
+    [/圆形展开|圆开|circle[_\s-]?open/, 'circleopen'],
+    [/圆形收起|圆闭|circle[_\s-]?close/, 'circleclose'],
+    [/像素化|pixelize/, 'pixelize'],
+    [/径向|radial/, 'radial'],
+    [/溶解|叠化|叠影|交叉淡化|淡化|淡入淡出|渐变|fade|dissolve/, 'fade'],
+  ];
+  for (const [re, kind] of rules) if (re.test(s)) return kind;
+  return 'fade';
+}
+function transitionLabel(raw) {
+  const k = transitionKind(raw);
+  if (k === 'cut') return '硬切';
+  return { fade: '淡化', fadeblack: '淡黑', fadewhite: '淡白', wipeleft: '左划像', wiperight: '右划像', wipeup: '上划像', wipedown: '下划像', slideleft: '左滑', slideright: '右滑', slideup: '上滑', slidedown: '下滑', circleopen: '圆形展开', circleclose: '圆形收拢', pixelize: '像素化', radial: '径向' }[k] || '淡化';
+}
+function planTransitionSec(prev, cur) {
+  const k = transitionKind(cur.transition);
+  if (k === 'cut') return 0;
+  const custom = Number(cur.setup?.transitionSec ?? cur.transition_sec);
+  const wanted = Number.isFinite(custom) && custom > 0 ? custom : Number(transitionDuration.value) || 0.4;
+  const d = Math.max(0.1, Math.min(1.5, wanted, dur(prev) / 2, dur(cur) / 2));
+  return Number(d.toFixed(3));
+}
+const exportSec = computed(() => {
+  const list = pickedClips.value;
+  if (!useTransitions.value || list.length < 2) return pickedSec.value;
+  let total = 0, prevDur = 0;
+  list.forEach((c, i) => {
+    let overlap = 0;
+    if (i > 0) {
+      const p = planTransitionSec(list[i - 1], c);
+      if (p > 0 && prevDur > p && dur(c) > p) overlap = p;
+    }
+    total = total + dur(c) - overlap;
+    prevDur = prevDur + dur(c) - overlap;
+  });
+  return Math.max(0, Number(total.toFixed(2)));
+});
 
 const dur = (c) => Number(c.duration_sec) || 5;
 const mediaUrl = (p) => {
   const s = String(p || '');
   if (!s) return '';
+  if (/^(https?:|data:|blob:)/i.test(s)) return s;
+  if (/^\/api\/media\//.test(s)) return s;
   if (/^([A-Za-z]:|\/)/.test(s)) return '/api/media/file?path=' + encodeURIComponent(s) + (project.value?.id ? '&project_id=' + encodeURIComponent(project.value.id) : '');
   return '/api/media/' + s.replace(/^\/?api\/media\//, '').replace(/^\/?media\//, '');
 };
+function frameSrc(c, which) {
+  if (!c) return '';
+  const e = c.extra || {};
+  if (which === 'first') {
+    const link = e.continuity;
+    if (c.setup?.linkPrev && link?.enabled && link.status === 'linked' && link.first_frame_path) return mediaUrl(link.first_frame_path);
+    if (e.head_frame) return mediaUrl(e.head_frame);
+    return mediaUrl(c.start_image || '');
+  }
+  if (e.tail_frame && (!e.tail_frame_video || e.tail_frame_video === (e.video_path || ''))) return mediaUrl(e.tail_frame);
+  return mediaUrl(c.end_image || '');
+}
+function frameCaption(c, which) {
+  const e = c?.extra || {};
+  if (which === 'first') {
+    const link = e.continuity;
+    if (c?.setup?.linkPrev && link?.enabled && link.status === 'linked' && link.first_frame_path) return `上一镜（镜${link.prev_shot_number || ''}）尾帧`;
+    if (e.head_frame) return '本镜成片首帧';
+    return c?.start_image ? '手动首帧 / 参考图' : '未设置';
+  }
+  if (e.tail_frame && (!e.tail_frame_video || e.tail_frame_video === (e.video_path || ''))) return '本镜成片尾帧';
+  return c?.end_image ? '手动尾帧参考' : '未设置';
+}
 async function removeFilm(f) {
   try {
     await ElMessageBox.confirm('删除这条成片导出记录？若成片文件仍在导出目录，会一并删除。', '删除导出记录', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' });
@@ -308,6 +406,8 @@ async function confirmExport() {
   try {
     const t = await api.post(`/api/projects/${project.value.id}/cut/export`, {
       episode_id: episodeId.value, shot_ids: picked.value,
+      use_transitions: useTransitions.value,
+      transition_duration: Number(transitionDuration.value) || 0.4,
     }, { signal: exportController.signal });
     ElMessage.success(`已提交成片导出任务 ${t.id}，正在合成 MP4`);
     exportOpen.value = false;
@@ -387,6 +487,9 @@ onMounted(load);
 .dm-link-btn { font-size: 12px; font-weight: 500; color: var(--el-color-primary, #409eff); text-decoration: none; cursor: pointer; line-height: 24px; padding: 0 2px; }
 .dm-link-btn:hover { opacity: .8; text-decoration: underline; }
 .dm-cut-export__tools { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+.dm-cut-export__options { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0; font-size: 12px; }
+.dm-cut-export__opt { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--dm-text, #ddd); font-weight: 600; }
+.dm-cut-export__tr { color: var(--dm-muted, #999); white-space: nowrap; }
 .dm-cut-export__list { max-height: 320px; overflow-y: auto; border: 1px solid var(--dm-border, #2b2b2b); border-radius: 6px; }
 .dm-cut-export__list label { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--dm-border, #2b2b2b); font-size: 12px; }
 .dm-cut-export__list label.is-off { opacity: .5; }

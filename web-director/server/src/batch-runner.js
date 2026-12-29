@@ -324,7 +324,7 @@ async function runTaskBatch(b) {
   const assetPaths = new Map(all('SELECT id, image_path FROM dm_assets WHERE project_id=?', [b.projectId]).map(a => [a.id, a.image_path || '']));
   const audioTargets = b.kind === 'asset_audio' ? new Map((b.targets || []).map(a => [String(a.id), a])) : new Map();
   const shotRows = b.kind === 'shot_video'
-    ? new Map(all('SELECT s.id, s.prompt, s.visual, s.start_image, s.extra, s.scene_asset_id, s.episode_id FROM dm_shots s JOIN dm_episodes e ON e.id=s.episode_id WHERE e.project_id=?', [b.projectId]).map(s => [s.id, s]))
+    ? new Map(all('SELECT s.id, s.prompt, s.visual, s.start_image, s.end_image, s.extra, s.scene_asset_id, s.episode_id FROM dm_shots s JOIN dm_episodes e ON e.id=s.episode_id WHERE e.project_id=?', [b.projectId]).map(s => [s.id, s]))
     : new Map();
   const shotPrompts = b.kind === 'shot_video'
     ? new Map(all('SELECT shot_id, prompt FROM dm_shot_prompt').map(p => [p.shot_id, p.prompt || '']))
@@ -342,8 +342,8 @@ async function runTaskBatch(b) {
   const toFrame = (v) => {
     if (!v) return undefined;
     const key = String(v).replace(/^\/?(api\/media\/|media\/)/, '');
-    return assetPaths.get(v) || assetPaths.get(key) || (/^(https?:|\/api\/media\/|media\/)/.test(String(v))
-      ? `/api/media/${String(v).replace(/^\/?(api\/media\/|media\/)/, '')}` : undefined);
+    return assetPaths.get(v) || assetPaths.get(key) || (/^(https?:|data:)/i.test(String(v))
+      ? String(v) : `/api/media/${key}`);
   };
   try {
     for (let i = 0; i < b.items.length; i++) {
@@ -380,6 +380,7 @@ async function runTaskBatch(b) {
           seconds: vg.seconds || undefined,
           seed: vg.seed || undefined,
           firstFrame: toFrame(s.start_image || extra.start_image || s.scene_asset_id || ''),
+          endFrame: toFrame(s.end_image || extra.end_image || ''),
           batch_id: b.id, batch_item_index: i,
         };
         input = { kind: 'shot_video', project_id: b.projectId, episode_id: s.episode_id || '', shot_id: it.id, params };

@@ -10,7 +10,7 @@ import * as agent from './agent.js';
 import { getConfig, saveConfig, publicConfig } from './config.js';
 import * as queue from './queue.js';
 import * as batchRunner from './batch-runner.js';
-import { probeMediaCapabilities, comfyGenerateImage } from './media.js';
+import { probeMediaCapabilities, comfyGenerateImage, extractVideoFrame } from './media.js';
 import * as ps from './platform-settings.js';
 import * as pm from './project-manager.js';
 import * as am from './asset-manager.js';
@@ -143,7 +143,11 @@ app.post('/api/projects/:id/cut/export', async (req, reply) => {
   const shotIds = ids.length ? ids : (b.shot_id ? [b.shot_id] : []);
   return reply.code(201).send(queue.enqueueTask({
     kind: 'episode_export', project_id: req.params.id, episode_id: b.episode_id || '',
-    params: { shot_ids: shotIds, name: b.name || '' },
+    params: {
+      shot_ids: shotIds, name: b.name || '',
+      use_transitions: b.use_transitions !== false,
+      transition_duration: b.transition_duration,
+    },
   }));
 });
 app.get('/api/projects/:id/films', async (req) => all(
@@ -425,6 +429,27 @@ app.get('/api/projects/:id/shots', async (req) => bm.listShots(req.params.id, re
 app.get('/api/projects/:id/episodes/:eid/shots', async (req) => bm.listShots(req.params.id, req.params.eid));
 app.put('/api/shots/:id', async (req) => bm.saveShot({ ...(req.body || {}), id: req.params.id }));
 app.post('/api/shots', async (req, reply) => reply.code(201).send(bm.saveShot(req.body || {})));
+app.post('/api/shots/:id/extract-frame', async (req, reply) => {
+  const shot = get('SELECT s.id, s.extra, e.project_id FROM dm_shots s JOIN dm_episodes e ON e.id=s.episode_id WHERE s.id=?', [req.params.id]);
+  if (!shot) return bad(reply, 'shot not found', 404);
+  const extra = parseJson(shot.extra, {});
+  const rawRef = String(extra.video_path || extra.videoGen?.slotPaths?.video || '').replace(/^\/?api\/media\//, '');
+  if (!rawRef) return bad(reply, '该镜头还没有成片视频，无法抽取画面帧', 400);
+  const stripped = rawRef.replace(/^\/?media\//, '');
+  const videoAbs = safeMediaPath(rawRef, shot.project_id) || safeMediaPath('media/' + stripped, shot.project_id);
+  if (!videoAbs) return bad(reply, '镜头成片文件不存在，无法抽取画面帧', 400);
+  const which = (req.body || {}).which === 'first' ? 'first' : 'last';
+  try {
+    const rel = await extractVideoFrame(videoAbs, { which, projectId: shot.project_id, shotId: shot.id });
+    if (!rel) return bad(reply, '抽取画面帧失败，请检查 ffmpeg 是否可用', 500);
+    if (which === 'first') { extra.head_frame = rel; extra.head_frame_at = Date.now(); }
+    else { extra.tail_frame = rel; extra.tail_frame_video = extra.video_path || rawRef; extra.tail_frame_at = Date.now(); }
+    run('UPDATE dm_shots SET extra=? WHERE id=?', [JSON.stringify(extra), shot.id]);
+    return { ok: true, which, path: rel, url: '/api/media/' + rel, extra };
+  } catch (e) {
+    return bad(reply, String(e.message || e).slice(0, 240), 500);
+  }
+});
 app.delete('/api/shots/:id', async (req) => bm.deleteShot(req.params.id) ? { deleted: req.params.id } : bad(reply, 'shot not found', 404));
 app.get('/api/shots/:id/setup', async (req) => get('SELECT * FROM dm_shot_setup WHERE shot_id=?', [req.params.id]));
 app.post('/api/shots/merge', async (req, reply) => bm.mergeShots((req.body || {}).ids || []) || bad(reply, '请至少选择两镜'));
@@ -451,6 +476,7 @@ app.post('/api/projects/:id/shots/generate', async (req, reply) => {
     params: {
       engine: b.engine || '', prompt: s.prompt?.prompt || s.prompt || s.setup?.h3 || s.visual,
       firstFrame: toFrame(s.start_image || s.extra?.start_image || s.scene_asset_id || ''),
+      endFrame: toFrame(s.end_image || s.extra?.end_image || ''),
     },
   }));
   return reply.code(201).send({ queued: tasks.length, tasks });

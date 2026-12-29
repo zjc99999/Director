@@ -212,8 +212,8 @@ sequenceDiagram
 | `storyboard` | 按镜头生成 1280×720 SVG 分镜帧与 `player.html` 离线时间轴播放器 |
 | `asset_image` | 读取已锁定状态（锁定且未 `force` 时拒绝）与提示词，调用 ComfyUI 图片工作流出图并写入 `dm_assets.image_path` 与历史；ComfyUI 不可用或失败时降级为离线 SVG 资产卡并记录告警 |
 | `asset_audio` | 取文本与音色指令调用 ComfyUI 音频工作流；角色资产保存 `voicePath/voicePrompt/voiceNotes` 并同步/创建链接的 `audio` 资产；音频资产写入 `image_path` |
-| `shot_video` | 汇总 H3/视频提示词、绑定场景/角色/道具参考图与首尾帧、声景与对白；按选择解析视频引擎；若角色有音色说明则先合成对白 TTS（带内容哈希缓存）并混音；记录调用结果与镜头视频路径 |
-| `episode_export` | 勾选已有视频的镜头进行拼接合成（H.264 MP4）；ffmpeg 不可用时降级为离线 HTML 成片播放器，结果记录为导出影片 |
+| `shot_video` | 汇总 H3/视频提示词、绑定场景/角色/道具参考图与首尾帧、声景与对白；开启「接上一镜」时先抽取上一镜成片尾帧作为本镜首帧并记录 `continuity`；按选择解析视频引擎（Tela 本地路径、ComfyUI 上传后按暴露参数注入、H3 转 data URL）；若角色有音色说明则先合成对白 TTS（带内容哈希缓存）并混音；生成后自动抽取成片首/尾帧写入镜头 `extra` 并记录镜头视频路径 |
+| `episode_export` | 勾选已有视频的镜头按顺序合成 H.264 MP4；可按镜头「转场」字段与导出参数使用 `xfade`/`acrossfade` 做转场，关闭时全部硬切；ffmpeg 不可用时降级为离线 HTML 成片播放器，结果记录为导出影片、转场列表与时长 |
 
 ### 7.2 批量任务（`batch-runner.js`）
 
@@ -237,12 +237,19 @@ flowchart LR
   H -->|否| I[任务失败：H3 视频 Provider 未配置]
 ```
 
-- **ComfyUI**：`comfyGenerateImage/Audio/Video` 提交 `/prompt` 并轮询 `/history`，下载输出；视频工作流支持从平台导入并编辑参数暴露图。
-- **Tela**：本机模型服务，支持 `refImages`、首尾帧、音频文件与进度回调；可按需自动拉起 `tela serve`。
-- **H3 直连**：使用 `config.h3.baseUrl/apiKey/model` 调用视频生成接口并下载结果；未配置时给出明确报错。
+- **ComfyUI**：`comfyGenerateImage/Audio/Video` 提交 `/prompt` 并轮询 `/history`，下载输出；视频工作流支持从平台导入并编辑参数暴露图。首/尾帧会先上传到 `/upload/image`，再按工作流暴露的参数（如 `first_frame` / `last_frame`）注入，不覆盖人工设置的参数；工作流未暴露对应参数时不注入，并在任务结果中警示「按工作流默认生成」。
+- **Tela**：本机模型服务，支持 `refImages`、首尾帧（本地绝对路径）、音频文件与进度回调；可按需自动拉起 `tela serve`。
+- **H3 直连**：使用 `config.h3.baseUrl/apiKey/model` 调用视频生成接口并下载结果；首/尾帧先由 `frameAsDataUrl` 转为 data URL 写入 `first_frame_image` / `last_frame_image`（远程接口不接受本地绝对路径）；未配置时给出明确报错。
 - **媒体能力探测**：`GET /api/media/capabilities` 检查 ComfyUI、H3 配置与 ffmpeg 可用性，供前端按钮态与任务前置判断。
 
-### 7.4 资产一致性与版本
+### 7.4 镜头衔接、首尾帧与转场导出
+
+- **接上一镜**：分镜设定里的 `setup.linkPrev`（兼容 `extra.linkPrev`）开启后，`shot_video` 在同一集内按镜号定位上一镜；仅当上一镜已有成片且 `extractVideoFrame(prevVideoAbs,{which:'last'})` 成功时，把抽出的尾帧作为本镜首帧（优先级高于手动 `start_image`），并把结果记录到上一镜 `extra.tail_frame/tail_frame_video/tail_frame_at` 与本镜 `extra.continuity`。失败原因（`no_previous_shot` / `previous_video_missing` / `extract_failed`）写入 `continuity.reason`，任务不因此中断，而是回退手动首帧或场景参考图；`extra.frame_input` 记录首/尾帧是否实际注入，供分镜卡片提示。
+- **帧输入与抽帧**：Tela 直接接收本地绝对路径；ComfyUI 上传后按暴露参数注入；H3 转 data URL 提交。生成完成后自动抽取成片首/尾帧写入 `extra.head_frame` / `extra.tail_frame` 供分镜卡片预览；`POST /api/shots/:id/extract-frame` 支持手动重新抽取并更新这两个字段。手动首/尾帧参考文本分别保存在 `start_image` / `end_image`。
+- **转场解析**：`parseTransition` 把镜头 `transition` 文本映射为 `cut` / `fade` / `fadeblack` / `fadewhite` / `wipe*` / `slide*` / `circleopen` / `circleclose` / `pixelize` / `radial`；空值或明确硬切为 `cut`，未知非空文本回退 `fade` 并标记 `fallback`。`transitionPlan` 第一镜固定硬切，后续每镜转场时长取 `setup.transitionSec`（如有）或导出请求的 `transition_duration`（默认 0.4s），并限制在前后镜时长一半与 1.5s 以内；`use_transitions=false` 时全部硬切。
+- **合成**：`ffmpegAssemble` 对带转场的相邻片段使用 `xfade`（视频）与 `acrossfade`（音频），硬切处直接拼接；每段转场使成片总时长减少对应时长，任务结果保存 `transitions` 与 `duration_sec`。前端 `Cut.vue` 在导出弹窗展示每镜转场、默认转场时长（0.1–1.5s）与预估成片时长；缺少 ffmpeg 时仍回退为离线 HTML 播放器。
+
+### 7.5 资产一致性与版本
 
 - **锁定（锁定定妆）**：`dm_assets.locked=1` 表示定稿；单资产/批量出图、提示词更新、删除等在服务端或前端受锁定保护（任务层面在 `asset_image` 校验，未带 `force` 直接拒绝）。
 - **版本恢复**：资产图像历史/设定历史、镜头设定/提示词历史、项目封面历史均保留快照，可通过恢复接口回退到某个版本。
@@ -292,6 +299,6 @@ flowchart LR
 - 补齐原版剩余 `/api/actions/:name` 动作、Swap/Prompt Master 等高级模块。
 - 提供可选的 schema 初始化/迁移与演示数据集，降低首次部署门槛。
 - 任务/批量状态外置（SQLite 持久化批量状态、可选并发控制），提升重启恢复与多用户能力。
-- 增加自动化测试（API 集成测试、前端组件测试）与 CI。
+- 在现有后端媒体/转场/首尾帧注入测试（`server/test/media.test.mjs`）基础上，增加 API 集成测试、前端组件测试与 CI。
 - 生产部署加固：认证、HTTPS、反向代理、systemd/Docker 封装与跨平台路径验证。
 - 阶段演进与问题修复细节见 [历史方案与演进记录](archive/WebGUI解决方案.md)。

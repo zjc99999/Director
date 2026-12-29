@@ -34,6 +34,76 @@ function relPath(abs, projectId = '') { return path.relative(mediaRootFor(projec
 function mediaUrl(rel) { return '/api/media/' + String(rel || '').replace(/^\/?media\//, ''); }
 function safeId(id) { return String(id || 'item').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'item'; }
 
+/**
+ * 从成片视频中抽取一帧（首帧或尾帧）保存到 generated/frames，返回相对媒体根目录的路径。
+ * 不依赖 ffprobe：尾帧用 ffmpeg 的 -sseof 从文件末尾回退定位，逐级回退保证短视频也能抽到。
+ */
+export async function extractVideoFrame(videoAbs, opts = {}) {
+  if (!videoAbs || !fs.existsSync(videoAbs)) return '';
+  const which = opts.which === 'first' ? 'first' : 'last';
+  const projectId = opts.projectId || '';
+  const shotId = opts.shotId || opts.shot_id || '';
+  const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated', 'frames'));
+  const out = path.join(dir, `${which === 'first' ? 'head' : 'tail'}-${safeId(shotId)}.jpg`);
+  const tmp = path.join(dir, `${which === 'first' ? 'head' : 'tail'}-${safeId(shotId)}.${process.pid}.${Date.now()}.tmp.jpg`);
+  const ffmpeg = getConfig().ffmpeg?.path || 'ffmpeg';
+  const tries = which === 'first'
+    ? [['-i', videoAbs, '-frames:v', '1', '-q:v', '2']]
+    : [
+        ['-sseof', '-0.05', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+        ['-sseof', '-0.3', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+        ['-sseof', '-1', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+      ];
+  let ok = false;
+  for (const inputArgs of tries) {
+    try {
+      if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch {} }
+      await execFileAsync(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', ...inputArgs, tmp], { timeout: 30000, maxBuffer: 1024 * 1024 });
+      if (fs.existsSync(tmp) && fs.statSync(tmp).size > 0) { ok = true; break; }
+    } catch { /* 尝试下一档回退 */ }
+  }
+  if (!ok) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    return '';
+  }
+  try { fs.renameSync(tmp, out); } catch { try { fs.unlinkSync(out); fs.renameSync(tmp, out); } catch {} }
+  if (!fs.existsSync(out) || fs.statSync(out).size <= 0) return '';
+  return relPath(out, projectId);
+}
+
+/** 将本地图片读成 data URL，供远程 H3 等不支持本地路径的 Provider 使用首/尾帧。 */
+export function frameAsDataUrl(abs) {
+  if (!abs || !fs.existsSync(abs)) return '';
+  const ext = path.extname(abs).toLowerCase();
+  const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : ext === '.bmp' ? 'image/bmp' : 'image/jpeg';
+  return `data:${mime};base64,${fs.readFileSync(abs).toString('base64')}`;
+}
+
+function comfyFirstFrameParam(p) {
+  const label = [p?.label, p?.name, p?.id, p?.inputKey].filter(Boolean).join(' ');
+  return /首帧|起始帧|first[_\s-]?(frame|image)|start[_\s-]?(frame|image)|init[_\s-]?image/i.test(label);
+}
+function comfyLastFrameParam(p) {
+  const label = [p?.label, p?.name, p?.id, p?.inputKey].filter(Boolean).join(' ');
+  return /尾帧|结束帧|末帧|last[_\s-]?(frame|image)|end[_\s-]?(frame|image)|tail[_\s-]?(frame|image)/i.test(label);
+}
+
+/** Upload a local image into ComfyUI's input directory and return the filename to reference in a workflow. */
+async function uploadComfyImage(base, abs) {
+  const ext = path.extname(abs).toLowerCase() || '.png';
+  const form = new FormData();
+  const buf = fs.readFileSync(abs);
+  form.append('image', new Blob([buf], { type: ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png' }), path.basename(abs));
+  form.append('type', 'input');
+  form.append('overwrite', 'true');
+  const res = await fetch(base + '/upload/image', { method: 'POST', body: form, signal: AbortSignal.timeout(60000) });
+  if (!res.ok) throw new Error(`ComfyUI /upload/image HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json().catch(() => ({}));
+  const name = data.name || data.filename;
+  if (!name) throw new Error('ComfyUI /upload/image 未返回文件名');
+  return data.subfolder ? `${data.subfolder}/${name}` : name;
+}
+
 export function renderShotSvg(shot, index, project = {}) {
   const visual = wrap(shot.visual || shot.prompt || '（无画面描述）', 42, 5);
   const dialogue = wrap(shot.dialogue || '', 46, 3);
@@ -384,6 +454,28 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
       } catch {}
     }
   }
+  // 首/尾帧注入：仅对当前已启用（exposed）且语义明确匹配的参数生效，不猜测未知自定义槽位。
+  const frameInput = {
+    firstRequested: !!opts.firstFrame, lastRequested: !!opts.lastFrame,
+    firstApplied: false, lastApplied: false, skipped: [],
+  };
+  const applyFrame = async (frameAbs, matcher, key) => {
+    if (!frameAbs) return;
+    if (!fs.existsSync(frameAbs)) { frameInput.skipped.push(`${key}:missing_file`); return; }
+    const p = exposed.find(matcher);
+    if (!p) { frameInput.skipped.push(`${key}:workflow_not_supported`); return; }
+    try {
+      const uploaded = await uploadComfyImage(base, frameAbs);
+      setInput(p, uploaded);
+      manual.add(p);
+      frameInput[key === 'first' ? 'firstApplied' : 'lastApplied'] = true;
+      frameInput[key === 'first' ? 'firstUploaded' : 'lastUploaded'] = uploaded;
+    } catch (e) {
+      throw new Error(`ComfyUI ${key === 'first' ? '首帧' : '尾帧'}上传失败：${String(e.message || e).slice(0, 240)}`);
+    }
+  };
+  await applyFrame(opts.firstFrame, comfyFirstFrameParam, 'first');
+  await applyFrame(opts.lastFrame, comfyLastFrameParam, 'last');
   for (const p of exposed) {
     if (manual.has(p)) continue;
     const label = String(p.label || ''), name = String(p.name || '');
@@ -448,7 +540,7 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
     const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
     const abs = path.join(dir, `${safeId(prompt_id)}.${ext}`);
     fs.writeFileSync(abs, Buffer.from(await view.arrayBuffer()));
-    return { path: relPath(abs, projectId), prompt_id, filename: file.filename, workflowId: wf.id };
+    return { path: relPath(abs, projectId), prompt_id, filename: file.filename, workflowId: wf.id, frameInput };
   }
   throw new Error('ComfyUI 视频生成超时（工作流长时间未返回结果）');
 }
@@ -461,7 +553,9 @@ export async function h3GenerateVideo(prompt, opts = {}) {
   const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.h3.apiKey}` };
   const payload = {
     model: cfg.h3.model, prompt: prompt.slice(0, 7000),
-    first_frame_image: opts.firstFrame || undefined, duration: Number(opts.duration || 6),
+    first_frame_image: opts.firstFrame || undefined,
+    last_frame_image: opts.lastFrame || undefined,
+    duration: Number(opts.duration || 6),
   };
   const res = await fetch(base + '/video_generation', { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(30000) });
   if (!res.ok) throw new Error(`H3 /video_generation HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -691,6 +785,60 @@ export async function mixAudioIntoVideo(videoAbs, audioAbs, opts = {}) {
   }
 }
 
+function clipDuration(shot) {
+  return Math.max(0.5, Math.min(60, Number(shot?.duration_sec || 3)));
+}
+
+/**
+ * 把分镜的自由文本转场意图映射为可用的 xfade 转场；空值/“无”/“硬切”等返回 cut。
+ * 原生支持：淡入淡出、溶解/叠化、黑场/白场、左右上下擦除、滑动、圆形展开/收起、像素化、径向。
+ */
+export function parseTransition(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { kind: 'cut', duration: 0, raw: text };
+  const t = text.toLowerCase();
+  if (/硬切|直切|跳切|切至|切到|直接切换|无转场|^cut$|^none$|^无$/.test(t)) return { kind: 'cut', duration: 0, raw: text };
+  const rules = [
+    [/黑场|黑屏|渐黑|fadeblack|dip[_\s-]?to[_\s-]?black|dip[_\s-]?black/, 'fadeblack'],
+    [/白场|白屏|闪白|fadewhite/, 'fadewhite'],
+    [/向右擦除|右擦|wipe[_\s-]?right/, 'wiperight'],
+    [/向左擦除|左擦|wipe[_\s-]?left/, 'wipeleft'],
+    [/向上擦除|上擦|wipe[_\s-]?up/, 'wipeup'],
+    [/向下擦除|下擦|wipe[_\s-]?down/, 'wipedown'],
+    [/向左滑动|左滑|slide[_\s-]?left/, 'slideleft'],
+    [/向右滑动|右滑|slide[_\s-]?right/, 'slideright'],
+    [/向上滑动|上滑|slide[_\s-]?up/, 'slideup'],
+    [/向下滑动|下滑|slide[_\s-]?down/, 'slidedown'],
+    [/圆形展开|圆开|circle[_\s-]?open/, 'circleopen'],
+    [/圆形收起|圆闭|circle[_\s-]?close/, 'circleclose'],
+    [/像素化|pixelize/, 'pixelize'],
+    [/径向|radial/, 'radial'],
+    [/左擦|wip.*left/, 'wipeleft'],
+    [/右擦|wip.*right/, 'wiperight'],
+    [/溶解|叠化|叠影|交叉淡化|淡化|淡入淡出|渐变|fade|dissolve/, 'fade'],
+  ];
+  for (const [re, kind] of rules) if (re.test(t)) return { kind, duration: 0, raw: text };
+  // 非空但未识别（例如模型写的“推近”）：退化为最稳妥的淡化转场，并保留原文供界面核对。
+  return { kind: 'fade', duration: 0, raw: text, fallback: true };
+}
+
+/** 计算每个镜头的入点转场（第一个镜头以及与上一镜的切换始终为 cut）。 */
+export function transitionPlan(shots, opts = {}) {
+  const list = Array.isArray(shots) ? shots : [];
+  const defaultDur = Number(opts.transitionDuration ?? 0.4);
+  return list.map((s, i) => {
+    if (i === 0 || opts.useTransitions === false) return { kind: 'cut', duration: 0, raw: String(s?.transition || '') };
+    const parsed = parseTransition(s?.transition);
+    if (parsed.kind === 'cut') return { ...parsed };
+    const prevDur = clipDuration(list[i - 1]);
+    const curDur = clipDuration(s);
+    const custom = Number(s?.setup?.transitionSec ?? s?.transition_sec ?? 0);
+    let dur = custom > 0 ? custom : (defaultDur > 0 ? defaultDur : 0.4);
+    dur = Math.max(0.1, Math.min(1.5, dur, prevDur / 2, curDur / 2));
+    return { ...parsed, duration: Number(dur.toFixed(3)) };
+  });
+}
+
 export async function ffmpegAssemble(studio, opts = {}) {
   const cfg = getConfig();
   const shots = opts.shots?.length ? opts.shots : (studio.shots || []);
@@ -700,7 +848,8 @@ export async function ffmpegAssemble(studio, opts = {}) {
   const name = opts.name || `episode-${safeId(studio.project?.id)}-${Date.now()}`;
   const outAbs = path.join(outDir, `${name}.mp4`);
   const tmpAbs = path.join(outDir, `${name}.exporting.mp4`);
-  const totalSec = shots.reduce((sum, s) => sum + Math.max(0.5, Math.min(60, Number(s.duration_sec || 3))), 0);
+  const plans = transitionPlan(shots, opts);
+  const totalSec = shots.reduce((sum, s, i) => sum + clipDuration(s) - (i > 0 && plans[i].kind !== 'cut' ? plans[i].duration : 0), 0);
   const [W, H] = resolveOutputSize(studio, opts);
   const notify = (percent, label) => emitProgress('film_progress', {
     projectId, taskId: opts.taskId || '', percent: Math.min(100, Math.max(0, Math.round(percent))), label,
@@ -726,18 +875,42 @@ export async function ffmpegAssemble(studio, opts = {}) {
     else if (isVideo) inputs.push('-t', String(dur), '-i', abs);
     else inputs.push('-f', 'lavfi', '-t', String(dur), '-i', 'color=c=0x111c2e:s=1280x720:r=24');
     const vLabel = `v${i}`, aLabel = `a${i}`;
-    vLabels.push(`[${vLabel}]`);
-    aLabels.push(`[${aLabel}]`);
     filters.push(
-      `[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=24,format=yuv420p,trim=duration=${dur},tpad=stop_mode=clone:stop_duration=${dur},trim=duration=${dur},setpts=PTS-STARTPTS[${vLabel}]`
+      `[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=24,format=yuv420p,trim=duration=${dur},tpad=stop_mode=clone:stop_duration=${dur},trim=duration=${dur},setpts=PTS-STARTPTS,settb=AVTB[${vLabel}]`
     );
     // 有音轨的视频保留原声（旁白/对白），无音轨镜头补静音，保证 concat 音画同步
     filters.push(withAudio
       ? `[${i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad,atrim=duration=${dur},asetpts=PTS-STARTPTS[${aLabel}]`
       : `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur},asetpts=PTS-STARTPTS[${aLabel}]`);
   }
-  const concatLabels = vLabels.flatMap((v, i) => [v, aLabels[i]]).join('');
-  filters.push(`${concatLabels}concat=n=${shots.length}:v=1:a=1[outv][outa]`);
+  // 按镜头顺序拼接：硬切走 concat（不重叠）；带转场的相邻镜头走 xfade/acrossfade（音画同步重叠）。
+  if (shots.length === 1) {
+    filters.push(`[v0]null[outv]`);
+    filters.push(`[a0]anull[outa]`);
+  } else {
+    let curV = '[v0]', curA = '[a0]', curDur = clipDuration(shots[0]);
+    for (let i = 1; i < shots.length; i++) {
+      const isLast = i === shots.length - 1;
+      const p = plans[i];
+      const curClip = clipDuration(shots[i]);
+      const canCross = p.kind !== 'cut' && curDur > p.duration && curClip > p.duration;
+      if (canCross) {
+        const off = Math.max(0, Math.min(curDur - p.duration, curDur - p.duration));
+        const vOut = isLast ? 'outv' : `fxv${i}`;
+        const aOut = isLast ? 'outa' : `fxa${i}`;
+        filters.push(`${curV}[v${i}]xfade=transition=${p.kind}:duration=${p.duration}:offset=${off.toFixed(3)}[${vOut}]`);
+        filters.push(`${curA}[a${i}]acrossfade=d=${p.duration}:c1=tri:c2=tri[${aOut}]`);
+        curV = `[${vOut}]`; curA = `[${aOut}]`;
+        curDur = curDur + curClip - p.duration;
+      } else {
+        const vOut = isLast ? 'outv' : `cxv${i}`;
+        const aOut = isLast ? 'outa' : `cxa${i}`;
+        filters.push(`${curV}${curA}[v${i}][a${i}]concat=n=2:v=1:a=1[${vOut}][${aOut}]`);
+        curV = `[${vOut}]`; curA = `[${aOut}]`;
+        curDur += curClip;
+      }
+    }
+  }
   const args = [
     '-y', ...inputs, '-filter_complex', filters.join(';'),
     '-map', '[outv]', '-map', '[outa]',
@@ -757,7 +930,11 @@ export async function ffmpegAssemble(studio, opts = {}) {
     try { if (fs.existsSync(tmpAbs)) fs.unlinkSync(tmpAbs); } catch {}
     throw e.message === '已取消导出' ? e : new Error(`ffmpeg 合成失败：${String(e.stderr || e.message).slice(-600)}`);
   }
-  return { path: relPath(outAbs, projectId), url: mediaUrl(relPath(outAbs, projectId)), shots: shots.length };
+  return {
+    path: relPath(outAbs, projectId), url: mediaUrl(relPath(outAbs, projectId)), shots: shots.length,
+    transitions: plans.slice(1).filter(p => p.kind !== 'cut').map(p => ({ kind: p.kind, duration: p.duration })),
+    duration_sec: Number(totalSec.toFixed(3)),
+  };
 }
 
 function resolveOutputSize(studio, opts = {}) {

@@ -9,7 +9,7 @@
         <StageCompleteMark v-if="currentStage" :status="currentStage.status" :done="currentStage.done"
           next-label="导演包" @confirm="confirmStage" @unconfirm="unconfirmStage" />
         <el-button size="small" class="dm-agent-entry" @click="openAgent()">💡 智能 Agent</el-button>
-        <el-button size="small" type="warning" plain :loading="genBusy" @click="batchGenerate">批量生成视频</el-button>
+        <el-button size="small" type="warning" plain :loading="genBusy" :disabled="genBusy" @click="batchGenerate">批量生成视频</el-button>
         <el-button size="small" @click="exportPack">导出导演包</el-button>
       </div>
     </div>
@@ -26,6 +26,10 @@
       <el-button size="small" type="danger" text :disabled="!shots.length" @click="clearEpisode">删除该集所有分镜</el-button>
       <div style="flex:1"></div>
       <span class="dm-muted">共 {{ shots.length }} 镜 · 已选 {{ checked.length }}</span>
+    </div>
+    <div class="dm-board-tip dm-muted">
+      连续镜头：开启「接上一镜」后，请按镜号顺序生成。生成时会优先自动抽取上一镜成片的最后一帧作为本镜首帧；
+      上一镜未生成或抽帧失败时回退到本镜手动首帧 / 场景参考图，并在镜头卡片中标注原因。
     </div>
 
     <div v-if="!episodeId" class="dm-empty">请先在大纲阶段建立分集</div>
@@ -44,7 +48,7 @@
           <div style="flex:1"></div>
           <el-button size="small" link @click="openShotAgent(s)">智能 Agent</el-button>
           <el-button size="small" link :disabled="promptBatchBusy" @click="generateShotPrompt(s)">生成分镜提示词</el-button>
-          <el-button size="small" link @click="generateOne(s)">生成视频</el-button>
+          <el-button size="small" link :disabled="genBusy" @click="generateOne(s)">生成视频</el-button>
           <el-button size="small" link type="danger" @click="removeShot(s)">删除</el-button>
         </div>
 
@@ -61,7 +65,10 @@
               <el-select v-model="s.setup.camera" size="small" style="width:140px" @change="save(s)">
                 <el-option v-for="x in cameras" :key="x" :label="x" :value="x" />
               </el-select>
-              <el-checkbox v-model="s.setup.linkPrev" size="small" @change="save(s)">接上一镜</el-checkbox>
+              <el-tooltip content="生成时自动抽取上一镜成片的最后一帧作为本镜首帧；请按镜号顺序生成，上一镜尚无成片时回退手动首帧" placement="top">
+                <el-checkbox v-model="s.setup.linkPrev" size="small" @change="save(s)">接上一镜</el-checkbox>
+              </el-tooltip>
+              <el-tag v-if="s.setup?.linkPrev" size="small" :type="linkState(s).type" effect="plain">{{ linkState(s).label }}</el-tag>
             </div>
             <div class="dm-label" style="margin-top:8px">对白 / 声景</div>
             <el-input v-model="s.dialogue" size="small" placeholder="对白" @blur="save(s)" />
@@ -139,15 +146,37 @@
             </template>
 
             <div class="dm-shot__media">
-              <div v-if="s.video_url" class="dm-shot__video">
-                <video :src="s.video_url" controls preload="metadata" />
-                <el-button size="small" link type="danger" @click="clearVideo(s)">清空成片</el-button>
+              <div class="dm-shot__video">
+                <template v-if="s.video_url">
+                  <video :src="s.video_url" controls preload="metadata" />
+                  <div class="dm-shot__video-actions">
+                    <el-button size="small" link :loading="frameBusy[s.id + ':first']" @click="extractFrame(s, 'first')">抽取成片首帧</el-button>
+                    <el-button size="small" link :loading="frameBusy[s.id + ':last']" @click="extractFrame(s, 'last')">抽取成片尾帧</el-button>
+                    <el-button size="small" link type="danger" @click="clearVideo(s)">清空成片</el-button>
+                  </div>
+                </template>
+                <div v-else class="dm-muted" style="font-size:12px">尚未生成视频</div>
               </div>
-              <div v-else class="dm-muted" style="font-size:12px">尚未生成视频</div>
+              <div class="dm-shot__frames">
+                <div class="dm-frame-card" @click="previewFrame(s, 'first')">
+                  <div class="dm-frame-card__cap">首帧 · {{ firstFrameCaption(s) }}</div>
+                  <img v-if="firstFrameUrl(s)" :src="firstFrameUrl(s)" alt="首帧" />
+                  <div v-else class="dm-frame-card__empty">暂无首帧</div>
+                </div>
+                <div class="dm-frame-card" @click="previewFrame(s, 'last')">
+                  <div class="dm-frame-card__cap">尾帧 · {{ ownTailUrl(s) ? '本镜成片尾帧' : '参考尾帧' }}</div>
+                  <img v-if="tailFrameUrl(s)" :src="tailFrameUrl(s)" alt="尾帧" />
+                  <div v-else class="dm-frame-card__empty">暂无尾帧</div>
+                </div>
+              </div>
               <div class="dm-shot__refs">
-                <span class="dm-muted">首帧</span><el-input v-model="s.start_image" size="small" placeholder="URL / 路径" @blur="save(s)" />
-                <span class="dm-muted">尾帧</span><el-input v-model="s.end_image" size="small" placeholder="URL / 路径" @blur="save(s)" />
+                <span class="dm-muted">首帧参考</span>
+                <el-input v-model="s.start_image" size="small"
+                  :placeholder="s.setup?.linkPrev ? '留空即可；上一镜无成片时回退到此首帧 / 场景图' : 'URL / 媒体库路径（可留空，回退场景参考图）'" @blur="save(s)" />
+                <span class="dm-muted">尾帧参考</span>
+                <el-input v-model="s.end_image" size="small" placeholder="URL / 媒体库路径（可选，仅支持尾帧参数的工作流生效）" @blur="save(s)" />
               </div>
+              <div v-if="continuityText(s)" class="dm-shot__continuity dm-muted">{{ continuityText(s) }}</div>
             </div>
           </div>
         </div>
@@ -198,6 +227,7 @@ const mediaPreviewOpen = ref(false);
 const mediaPreviewItem = ref(null);
 const genBusy = ref(false);
 const promptBatchBusy = ref(false);
+const frameBusy = ref({});
 const histVisible = ref(false);
 const histKind = ref('prompt');
 const histShot = ref(null);
@@ -226,6 +256,103 @@ const assetThumb = (a) => {
   const p = a?.image_path || '';
   return p ? (/^https?:\/\/|^\//.test(p) ? p : '/api/media/' + p.replace(/^\/?(api\/media\/|media\/)/, '')) : '';
 };
+
+function mediaUrl(p) {
+  const raw = String(p || '').trim();
+  if (!raw) return '';
+  if (/^(https?:|data:|blob:)/i.test(raw)) return raw;
+  if (/^\/api\/media\//.test(raw)) return raw;
+  if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('/')) {
+    return '/api/media/file?path=' + encodeURIComponent(raw) + (project.value?.id ? '&project_id=' + encodeURIComponent(project.value.id) : '');
+  }
+  return '/api/media/' + raw.replace(/^\/?media\//, '');
+}
+
+const reasonLabel = (r) => ({
+  no_previous_shot: '已是首镜', previous_video_missing: '上一镜尚无成片', extract_failed: '上一镜尾帧抽取失败',
+}[r] || r || '待生成');
+
+function linkState(s) {
+  if (!s.setup?.linkPrev) return { type: 'info', label: '' };
+  const c = s.extra?.continuity;
+  if (!c || !c.enabled) return { type: 'info', label: '待生成时衔接' };
+  if (c.status === 'linked') return { type: 'success', label: `已衔接镜 ${c.prev_shot_number || ''} 尾帧` };
+  if (c.status === 'fallback_manual') return { type: 'warning', label: '已回退手动首帧：' + reasonLabel(c.reason) };
+  return { type: 'info', label: '待生成时衔接' };
+}
+
+function firstFrameCaption(s) {
+  const c = s.extra?.continuity;
+  if (s.setup?.linkPrev) {
+    if (c?.enabled && c.status === 'linked') return `自动衔接镜 ${c.prev_shot_number || ''} 尾帧`;
+    return '生成时自动取上一镜尾帧';
+  }
+  return '手动 / 参考';
+}
+
+// 判断 extra 中自动抽取的尾帧是否仍归属于当前成片，避免清空或替换成片后展示旧尾帧。
+function tailIsFresh(s) {
+  const e = s.extra || {};
+  return Boolean(e.tail_frame && (!e.tail_frame_video || e.tail_frame_video === (e.video_path || '')));
+}
+function ownTailUrl(s) { return tailIsFresh(s) ? mediaUrl(s.extra.tail_frame) : ''; }
+
+function firstFrameUrl(s) {
+  const c = s.extra?.continuity;
+  if (s.setup?.linkPrev && c?.enabled && c.status === 'linked' && c.first_frame_path) return mediaUrl(c.first_frame_path);
+  if (s.extra?.head_frame) return mediaUrl(s.extra.head_frame);
+  return mediaUrl(s.start_image || '');
+}
+function tailFrameUrl(s) {
+  const own = ownTailUrl(s);
+  if (own) return own;
+  return mediaUrl(s.end_image || '');
+}
+
+function frameApplyText(fi) {
+  if (!fi) return '';
+  const parts = [];
+  if (fi.firstRequested) parts.push(fi.firstApplied ? '首帧已注入' : '首帧未注入');
+  if (fi.lastRequested) parts.push(fi.lastApplied ? '尾帧已注入' : '尾帧未注入');
+  if (fi.skipped?.length) parts.push('跳过：' + fi.skipped.join('、'));
+  return parts.join('，');
+}
+
+function continuityText(s) {
+  if (!s.setup?.linkPrev) return '';
+  const c = s.extra?.continuity;
+  if (!c || !c.enabled) return '已开启衔接：下次生成本镜时会自动抽取上一镜成片的最后一帧作为首帧。';
+  if (c.status === 'linked') {
+    const fi = frameApplyText(c.frame_input);
+    return `已用第 ${c.prev_shot_number || '?'} 镜的成片尾帧作为本镜首帧${fi ? '；首尾帧参数：' + fi : ''}。`;
+  }
+  if (c.status === 'fallback_manual') {
+    return `上次生成未能取到上一镜尾帧（${reasonLabel(c.reason)}），已回退到本镜手动首帧 / 场景参考图。`;
+  }
+  return '';
+}
+
+function previewFrame(s, which) {
+  const url = which === 'first' ? firstFrameUrl(s) : tailFrameUrl(s);
+  if (!url) { ElMessage.info(which === 'first' ? '该镜头暂无首帧可预览' : '该镜头暂无尾帧可预览'); return; }
+  mediaPreviewItem.value = { kind: 'image', name: `镜 ${s.number} · ${which === 'first' ? firstFrameCaption(s) : (ownTailUrl(s) ? '成片尾帧' : '参考尾帧')}`, url };
+  mediaPreviewOpen.value = true;
+}
+
+async function extractFrame(s, which) {
+  const key = s.id + ':' + which;
+  if (frameBusy.value[key]) return;
+  frameBusy.value = { ...frameBusy.value, [key]: true };
+  try {
+    const r = await api.post(`/api/shots/${s.id}/extract-frame`, { which });
+    s.extra = r.extra || { ...(s.extra || {}) };
+    ElMessage.success(which === 'first' ? '已更新成片首帧' : '已更新成片尾帧');
+  } catch (e) {
+    ElMessage.error('抽取画面帧失败：' + (e.response?.data?.error || e.message));
+  } finally {
+    frameBusy.value = { ...frameBusy.value, [key]: false };
+  }
+}
 function boundAssets(s) {
   const ids = [s.scene_asset_id, ...(s.character_ids || []), ...(s.prop_ids || []), ...(s.extra?.audio_ids || [])];
   return [...new Set(ids.filter(Boolean))].map(assetById).filter(Boolean);
@@ -423,7 +550,9 @@ async function unconfirmStage() {
   await store.openProject(project.value.id);
 }
 function clearVideo(s) {
-  s.extra = { ...(s.extra || {}), video_path: '' };
+  s.extra = {
+    ...(s.extra || {}), video_path: '', tail_frame: '', head_frame: '', tail_frame_video: '',
+  };
   s.video_url = '';
   save(s);
 }
@@ -453,6 +582,7 @@ onMounted(load);
 .dm-stage__head p { margin: 0; font-size: 12px; }
 .dm-stage__actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .dm-board-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid var(--dm-border, #2b2b2b); border-radius: 8px; }
+.dm-board-tip { font-size: 12px; line-height: 1.6; padding: 0 2px; }
 .dm-empty { padding: 40px; text-align: center; color: var(--dm-muted, #888); }
 .dm-shot { border: 1px solid var(--dm-border, #2b2b2b); border-radius: 8px; background: var(--dm-card, #1b1b1b); margin-bottom: 12px; }
 .dm-shot.is-checked { border-color: rgba(232,201,138,.6); }
@@ -467,6 +597,13 @@ onMounted(load);
 .dm-shot__media { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--dm-border, #2b2b2b); }
 .dm-shot__video { display: flex; align-items: center; gap: 10px; }
 .dm-shot__video video { max-width: 260px; max-height: 150px; border-radius: 6px; background: #000; }
+.dm-shot__video-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.dm-shot__frames { display: flex; gap: 8px; margin-top: 8px; }
+.dm-frame-card { width: 156px; border: 1px solid var(--dm-border, #2b2b2b); border-radius: 6px; overflow: hidden; background: #111; cursor: zoom-in; }
+.dm-frame-card__cap { font-size: 11px; color: var(--dm-muted, #aaa); padding: 3px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dm-frame-card img { display: block; width: 100%; height: 86px; object-fit: cover; }
+.dm-frame-card__empty { height: 86px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--dm-muted, #888); }
+.dm-shot__continuity { font-size: 12px; line-height: 1.5; margin-top: 4px; }
 .dm-shot__refs { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 .dm-shot__assets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .dm-asset-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--dm-border, #333); border-radius: 12px; font-size: 11px; }
