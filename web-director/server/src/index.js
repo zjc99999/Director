@@ -494,6 +494,21 @@ app.post('/api/projects/:id/keyframes/generate', async (req, reply) => {
     boundaries: preview.map(x => ({ ...x, status: x.ready && !force ? 'ready' : 'queued' })),
   });
 });
+app.post('/api/projects/:id/keyframes/manual', async (req, reply) => {
+  const studio = act.loadStudio(req.params.id);
+  if (!studio) return bad(reply, 'project not found', 404);
+  const b = req.body || {};
+  try {
+    return await kf.setManualBoundaryKeyframe(studio, String(b.prev_shot_id || '').trim(), String(b.next_shot_id || '').trim(), {
+      projectId: req.params.id,
+      source_shot_id: String(b.source_shot_id || '').trim(),
+      which: b.which,
+      at_seconds: b.at_seconds,
+    });
+  } catch (e) {
+    return bad(reply, String(e.message || e).slice(0, 240), Number(e.statusCode) || 400);
+  }
+});
 // ---- 通用平滑过渡配置 / 接缝评估 / 一键平滑优化 ----
 app.get('/api/projects/:id/continuity-config', async (req, reply) => {
   const p = get('SELECT id FROM dm_projects WHERE id=?', [req.params.id]);

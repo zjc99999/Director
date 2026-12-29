@@ -40,13 +40,16 @@ function safeId(id) { return String(id || 'item').replace(/[^a-zA-Z0-9_-]/g, '')
  */
 export async function extractVideoFrame(videoAbs, opts = {}) {
   if (!videoAbs || !fs.existsSync(videoAbs)) return '';
-  const which = ['first', 'last', 'prelast'].includes(opts.which) ? opts.which : 'last';
+  const which = ['first', 'last', 'prelast', 'at'].includes(opts.which) ? opts.which : 'last';
+  const atSeconds = Number(opts.atSeconds);
+  if (which === 'at' && (!Number.isFinite(atSeconds) || atSeconds < 0)) return '';
   const projectId = opts.projectId || '';
   const shotId = opts.shotId || opts.shot_id || '';
   const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated', 'frames'));
-  const prefix = which === 'first' ? 'head' : which === 'prelast' ? 'pretail' : 'tail';
-  const out = path.join(dir, `${prefix}-${safeId(shotId)}.jpg`);
-  const tmp = path.join(dir, `${prefix}-${safeId(shotId)}.${process.pid}.${Date.now()}.tmp.jpg`);
+  const prefix = which === 'first' ? 'head' : which === 'at' ? 'at' : which === 'prelast' ? 'pretail' : 'tail';
+  const suffix = opts.unique ? `-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` : '';
+  const out = path.join(dir, `${prefix}-${safeId(shotId)}${suffix}.jpg`);
+  const tmp = path.join(dir, `${prefix}-${safeId(shotId)}${suffix}.${process.pid}.${Date.now()}.tmp.jpg`);
   const ffmpeg = getConfig().ffmpeg?.path || 'ffmpeg';
   const tries = which === 'first'
     ? [['-i', videoAbs, '-frames:v', '1', '-q:v', '2']]
@@ -56,11 +59,16 @@ export async function extractVideoFrame(videoAbs, opts = {}) {
           ['-sseof', '-0.35', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
           ['-sseof', '-0.18', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
         ]
-    : [
-        ['-sseof', '-0.05', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
-        ['-sseof', '-0.3', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
-        ['-sseof', '-1', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
-      ];
+      : which === 'at'
+        ? [
+            ['-ss', String(atSeconds), '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+            ['-i', videoAbs, '-ss', String(atSeconds), '-frames:v', '1', '-q:v', '2'],
+          ]
+      : [
+          ['-sseof', '-0.05', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+          ['-sseof', '-0.3', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+          ['-sseof', '-1', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+        ];
   let ok = false;
   for (const inputArgs of tries) {
     try {

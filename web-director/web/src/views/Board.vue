@@ -210,19 +210,23 @@
                   <div class="dm-frame-card__cap">入镜边界关键帧 · 镜 {{ incomingBoundary(s).prev_number }} → 本镜 · {{ incomingBoundary(s).ready ? '已就绪' : '待生成' }}</div>
                   <img v-if="incomingBoundary(s).ready && incomingBoundary(s).path" :src="mediaUrl(incomingBoundary(s).path)" alt="入镜边界关键帧" />
                   <div v-else class="dm-frame-card__empty">待生成</div>
-                  <el-button class="dm-frame-card__regen" size="small" link type="primary"
-                    :loading="regeneratingBoundary === incomingBoundary(s).id"
-                    @click.stop="regenerateBoundary(incomingBoundary(s))">仅重生成</el-button>
-                </div>
-                <div v-if="outgoingBoundary(s)" class="dm-frame-card" :class="{ 'is-pending': !outgoingBoundary(s).ready }"
-                  :title="outgoingBoundary(s).ready ? '点击预览出镜边界关键帧' : '出镜边界关键帧尚未生成'" @click="previewBoundary(outgoingBoundary(s))">
-                  <div class="dm-frame-card__cap">出镜边界关键帧 · 本镜 → 镜 {{ outgoingBoundary(s).next_number }} · {{ outgoingBoundary(s).ready ? '已就绪' : '待生成' }}</div>
-                  <img v-if="outgoingBoundary(s).ready && outgoingBoundary(s).path" :src="mediaUrl(outgoingBoundary(s).path)" alt="出镜边界关键帧" />
-                  <div v-else class="dm-frame-card__empty">待生成</div>
-                  <el-button class="dm-frame-card__regen" size="small" link type="primary"
-                    :loading="regeneratingBoundary === outgoingBoundary(s).id"
-                    @click.stop="regenerateBoundary(outgoingBoundary(s))">仅重生成</el-button>
-                </div>
+                   <el-button class="dm-frame-card__regen" size="small" link type="primary"
+                     :loading="regeneratingBoundary === incomingBoundary(s).id"
+                     @click.stop="regenerateBoundary(incomingBoundary(s))">仅重生成</el-button>
+                   <el-button class="dm-frame-card__manual" size="small" link type="warning"
+                     @click.stop="openManualBoundary(incomingBoundary(s), 'last')">从视频抽帧设边界</el-button>
+                 </div>
+                 <div v-if="outgoingBoundary(s)" class="dm-frame-card" :class="{ 'is-pending': !outgoingBoundary(s).ready }"
+                   :title="outgoingBoundary(s).ready ? '点击预览出镜边界关键帧' : '出镜边界关键帧尚未生成'" @click="previewBoundary(outgoingBoundary(s))">
+                   <div class="dm-frame-card__cap">出镜边界关键帧 · 本镜 → 镜 {{ outgoingBoundary(s).next_number }} · {{ outgoingBoundary(s).ready ? '已就绪' : '待生成' }}</div>
+                   <img v-if="outgoingBoundary(s).ready && outgoingBoundary(s).path" :src="mediaUrl(outgoingBoundary(s).path)" alt="出镜边界关键帧" />
+                   <div v-else class="dm-frame-card__empty">待生成</div>
+                   <el-button class="dm-frame-card__regen" size="small" link type="primary"
+                     :loading="regeneratingBoundary === outgoingBoundary(s).id"
+                     @click.stop="regenerateBoundary(outgoingBoundary(s))">仅重生成</el-button>
+                   <el-button class="dm-frame-card__manual" size="small" link type="warning"
+                     @click.stop="openManualBoundary(outgoingBoundary(s), 'first')">从视频抽帧设边界</el-button>
+                 </div>
               </div>
               <div class="dm-shot__refs">
                 <span class="dm-muted">首帧参考</span>
@@ -265,6 +269,35 @@
         <audio v-else-if="mediaPreviewItem?.kind === 'audio'" :src="mediaPreviewItem.url" controls style="width:100%" />
       </div>
     </el-dialog>
+
+    <el-dialog v-model="manualBoundaryOpen" title="从已有成片抽帧设为边界关键帧" width="560px" append-to-body>
+      <template v-if="manualBoundary">
+        <div class="dm-muted" style="font-size:12px;line-height:1.6;margin-bottom:12px">
+          镜 {{ manualBoundary.prev_number }} → 镜 {{ manualBoundary.next_number }}：抽取的画面会同时设为镜 {{ manualBoundary.prev_number }} 的「出镜边界关键帧」与镜 {{ manualBoundary.next_number }} 的「入镜边界关键帧」，作为后续视频生成的首尾锚点；现有 AI 边界将被替换，两端旧的边界一致性校验结果会清空。
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+          <span class="dm-label">来源镜头</span>
+          <el-select v-model="manualSourceShotId" size="small" style="width:220px" placeholder="选择已有成片的镜头">
+            <el-option v-for="v in manualVideoShots" :key="v.id" :label="`镜 ${v.number}`" :value="v.id" />
+          </el-select>
+          <span v-if="!manualVideoShots.length" class="dm-warn-chip">当前分集尚无可用成片视频</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span class="dm-label">抽取位置</span>
+          <el-radio-group v-model="manualWhich" size="small">
+            <el-radio-button value="first">首帧</el-radio-button>
+            <el-radio-button value="last">尾帧</el-radio-button>
+            <el-radio-button value="at">指定时间点</el-radio-button>
+          </el-radio-group>
+          <el-input-number v-if="manualWhich === 'at'" v-model="manualAtSeconds" size="small" :min="0" :step="0.5" :precision="2" style="width:130px" />
+          <span v-if="manualWhich === 'at'" class="dm-muted" style="font-size:11px">秒</span>
+        </div>
+      </template>
+      <template #footer>
+        <el-button size="small" @click="manualBoundaryOpen = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="manualBoundaryBusy" :disabled="!manualSourceShotId" @click="applyManualBoundary">设为边界关键帧</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -301,6 +334,13 @@ const histRows = ref([]);
 const keyframes = ref({ boundaries: [], count: 0, ready: 0, defaults: { threshold: 0.72, retries: 2 } });
 const regeneratingBoundary = ref('');
 const keyframeBusy = ref(false);
+const manualBoundaryOpen = ref(false);
+const manualBoundary = ref(null);
+const manualSourceShotId = ref('');
+const manualWhich = ref('last');
+const manualAtSeconds = ref(0);
+const manualBoundaryBusy = ref(false);
+const manualVideoShots = computed(() => (shots.value || []).filter(s => s.video_url).sort((a, b) => Number(a.number) - Number(b.number)));
 const checkBusy = ref({});
 const acceptBusy = ref({});
 const consistencyThreshold = ref(0.72);
@@ -630,6 +670,39 @@ async function regenerateBoundary(boundary) {
   } finally {
     regeneratingBoundary.value = '';
     finishProgress();
+  }
+}
+
+function openManualBoundary(boundary, defaultWhich = 'last') {
+  if (!boundary || !project.value) return;
+  manualBoundary.value = boundary;
+  manualWhich.value = defaultWhich;
+  manualAtSeconds.value = 0;
+  const preferred = defaultWhich === 'first' ? boundary.next_shot_id : boundary.prev_shot_id;
+  manualSourceShotId.value = (manualVideoShots.value.find(s => s.id === preferred) || manualVideoShots.value[0])?.id || '';
+  manualBoundaryOpen.value = true;
+}
+
+async function applyManualBoundary() {
+  if (!manualBoundary.value || !project.value || !manualSourceShotId.value || manualBoundaryBusy.value) return;
+  const b = manualBoundary.value;
+  manualBoundaryBusy.value = true;
+  try {
+    const r = await api.post(`/api/projects/${project.value.id}/keyframes/manual`, {
+      prev_shot_id: b.prev_shot_id,
+      next_shot_id: b.next_shot_id,
+      source_shot_id: manualSourceShotId.value,
+      which: manualWhich.value,
+      at_seconds: manualWhich.value === 'at' ? manualAtSeconds.value : undefined,
+    });
+    manualBoundaryOpen.value = false;
+    await loadKeyframes();
+    await load();
+    ElMessage.success(`已设为镜 ${b.prev_number} → 镜 ${b.next_number} 的边界关键帧（${r.width || '?'}×${r.height || '?'}）`);
+  } catch (e) {
+    ElMessage.error('从视频抽帧设边界失败：' + (e.response?.data?.error || e.message));
+  } finally {
+    manualBoundaryBusy.value = false;
   }
 }
 
@@ -964,6 +1037,7 @@ onMounted(load);
 .dm-frame-card img { display: block; width: 100%; height: 86px; object-fit: cover; }
 .dm-frame-card__empty { height: 86px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--dm-muted, #888); }
 .dm-frame-card__regen { display: block; width: 100%; font-size: 11px; height: 22px; }
+.dm-frame-card__manual { display: block; width: 100%; font-size: 11px; height: 22px; margin-left: 0; }
 .dm-shot__continuity { font-size: 12px; line-height: 1.5; margin-top: 4px; }
 .dm-shot__check { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 6px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--dm-border, #2b2b2b); border-left-width: 3px; font-size: 12px; line-height: 1.5; }
 .dm-shot__check-text { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }

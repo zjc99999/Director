@@ -400,3 +400,56 @@ test('P2 闭环：重试仍不达标保留成片，人工确认后可持久化�
   const missing = await api('POST', '/api/shots/sh_missing/continuity/accept', {});
   assert.equal(missing.status, 404);
 });
+
+test('人工从已有成片抽首/尾帧设为入镜/出镜边界关键帧', async () => {
+  const before = await api('GET', `/api/projects/${state.projectId}/keyframes?episode_id=${encodeURIComponent(state.episodeId)}`);
+  assert.equal(before.status, 200);
+  const abBefore = before.data.boundaries.find(b => b.prev_shot_id === state.shots.A.id && b.next_shot_id === state.shots.B.id);
+  assert.equal(abBefore.ready, true);
+
+  // 默认来源（上一镜成片）不存在时应返回 400，且保留原边界。
+  const noVideo = await api('POST', `/api/projects/${state.projectId}/keyframes/manual`, {
+    prev_shot_id: state.shots.A.id, next_shot_id: state.shots.B.id, which: 'last',
+  });
+  assert.equal(noVideo.status, 400);
+  assert.match(noVideo.data.error, /还没有可用的成片视频/);
+  let studio = await api('GET', `/api/projects/${state.projectId}`);
+  assert.equal(studio.data.shots.find(s => s.id === state.shots.A.id).extra.keyframe_tail.path, abBefore.path);
+
+  // 从下一镜（镜 2）成片抽首帧设为 A→B 的共享边界。
+  const manual = await api('POST', `/api/projects/${state.projectId}/keyframes/manual`, {
+    prev_shot_id: state.shots.A.id, next_shot_id: state.shots.B.id,
+    source_shot_id: state.shots.B.id, which: 'first',
+  });
+  assert.equal(manual.status, 200, manual.text);
+  assert.equal(manual.data.ok, true);
+  assert.equal(manual.data.source.backend, 'manual');
+  assert.equal(manual.data.source.source_shot_id, state.shots.B.id);
+  assert.equal(manual.data.source.source_which, 'first');
+  assert.match(manual.data.path, /^generated\/keyframes\/boundary-.+-manual-\d+\.jpg$/);
+  assert.notEqual(manual.data.path, abBefore.path);
+  assert.equal(manual.data.width, 320);
+  assert.equal(manual.data.height, 180);
+
+  const media = await fetch(`${state.base}/api/media/${manual.data.path}`);
+  assert.equal(media.status, 200);
+  assert.ok((await media.arrayBuffer()).byteLength > 500);
+
+  studio = await api('GET', `/api/projects/${state.projectId}`);
+  const shotA = studio.data.shots.find(s => s.id === state.shots.A.id);
+  const shotB = studio.data.shots.find(s => s.id === state.shots.B.id);
+  assert.equal(shotA.extra.keyframe_tail.path, manual.data.path);
+  assert.equal(shotB.extra.keyframe_head.path, manual.data.path);
+  assert.equal(shotA.extra.keyframe_tail.source, 'manual_video_frame');
+  assert.equal(shotB.extra.keyframe_head.status, 'ready');
+  assert.equal(shotA.extra.keyframe_tail.prompt_hash, shotB.extra.keyframe_head.prompt_hash);
+  assert.equal(shotB.extra.continuity_check, undefined, '替换边界后应清掉旧的一致性校验');
+
+  const after = await api('GET', `/api/projects/${state.projectId}/keyframes?episode_id=${encodeURIComponent(state.episodeId)}`);
+  assert.equal(after.data.ready, 2);
+  const abAfter = after.data.boundaries.find(b => b.prev_shot_id === state.shots.A.id && b.next_shot_id === state.shots.B.id);
+  const bcAfter = after.data.boundaries.find(b => b.prev_shot_id === state.shots.B.id && b.next_shot_id === state.shots.C.id);
+  assert.equal(abAfter.ready, true);
+  assert.equal(abAfter.path, manual.data.path);
+  assert.equal(bcAfter.path, before.data.boundaries.find(b => b.prev_shot_id === state.shots.B.id).path, '其他边界不受影响');
+});

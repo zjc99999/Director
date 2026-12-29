@@ -316,6 +316,75 @@ export async function ensureBoundaryKeyframe(studio, prevId, nextId, opts = {}) 
   return boundaryResult(boundary, rel, { ok: true, reused: false, width: frameDims?.width || null, height: frameDims?.height || null });
 }
 
+function manualError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+/**
+ * 人工拟合过渡：从已有成片视频中抽取首帧、尾帧或指定时间点的一帧，
+ * 直接设为 prev → next 的共享边界关键帧（同时成为上一镜的出镜边界与下一镜的入镜边界）。
+ * 失败时不改动已有边界；成功时清掉两端旧的连续性校验结果，等待重新校验或重生成。
+ * opts.extractFrame / opts.inspectImage 可注入用于测试。
+ */
+export async function setManualBoundaryKeyframe(studio, prevId, nextId, opts = {}) {
+  const projectId = opts.projectId || studio?.project?.id || '';
+  const boundary = listBoundaries(studio, '').find(b => b.prev.id === prevId && b.next.id === nextId);
+  if (!boundary) throw manualError(400, '找不到对应的连续镜头边界（下一镜需开启「接上一镜」）');
+
+  const which = ['first', 'last', 'at'].includes(opts.which)
+    ? opts.which
+    : (opts.source_shot_id === boundary.next.id ? 'first' : 'last');
+  const sourceId = String(opts.source_shot_id || (which === 'first' ? boundary.next.id : boundary.prev.id)).trim();
+  const sourceRow = get('SELECT s.id, s.number, s.extra, e.project_id FROM dm_shots s JOIN dm_episodes e ON e.id=s.episode_id WHERE s.id=?', [sourceId]);
+  if (!sourceRow) throw manualError(400, '找不到抽帧来源镜头');
+  if (sourceRow.project_id !== projectId) throw manualError(400, '抽帧来源镜头不属于当前项目');
+  const sourceExtra = parseJson(sourceRow.extra, {});
+  const rawRef = String(sourceExtra.video_path || sourceExtra.videoGen?.slotPaths?.video || '')
+    .replace(/^\/?api\/media\//, '').replace(/\\/g, '/');
+  const videoAbs = absUnderMedia(rawRef, projectId);
+  if (!videoAbs) throw manualError(400, `镜 ${sourceRow.number ?? sourceId} 还没有可用的成片视频，无法抽帧`);
+
+  const atSeconds = which === 'at' ? Number(opts.at_seconds ?? opts.atSeconds) : undefined;
+  if (which === 'at' && (!Number.isFinite(atSeconds) || atSeconds < 0)) throw manualError(400, '指定时间点必须是非负秒数');
+
+  const extract = opts.extractFrame || extractVideoFrame;
+  const inspect = opts.inspectImage || probeImageDimensions;
+  const extractedRel = await extract(videoAbs, { which, atSeconds, projectId, shotId: sourceRow.id, unique: true });
+  if (!extractedRel) throw manualError(500, '从成片抽帧失败，请检查 ffmpeg 是否可用或指定时间点是否超出视频长度');
+  const extractedAbs = absUnderMedia(extractedRel, projectId);
+  if (!extractedAbs) throw manualError(500, '抽取的帧路径无效');
+  const dims = await inspect(extractedAbs);
+  const check = validateBoundaryFrameSize(dims);
+  if (!check.ok) throw manualError(400, check.error.replace(/^生成的边界关键帧/, '抽取的成片帧'));
+
+  const dir = path.join(mediaBase(projectId), 'generated', 'keyframes');
+  fs.mkdirSync(dir, { recursive: true });
+  const dstAbs = path.join(dir, `boundary-${safePart(boundary.prev.id)}-${safePart(boundary.next.id)}-manual-${Date.now()}.jpg`);
+  fs.copyFileSync(extractedAbs, dstAbs);
+  const rel = relUnderMedia(dstAbs, projectId);
+  const source = {
+    backend: 'manual', source: 'manual_video_frame',
+    source_shot_id: sourceRow.id, source_number: sourceRow.number,
+    source_video: rawRef, source_which: which,
+    ...(which === 'at' ? { source_at_seconds: atSeconds } : {}),
+  };
+  const base = {
+    boundary_id: boundary.id, status: 'ready', path: rel,
+    prompt_hash: boundary.prompt_hash, prompt: boundary.prompt,
+    width: check.width, height: check.height, aspect: check.aspect,
+    ...source, created_at: Date.now(),
+    prev_shot_id: boundary.prev.id, next_shot_id: boundary.next.id,
+    prev_number: boundary.prev.number, next_number: boundary.next.number,
+  };
+  writeBoundaryKeyframe(boundary.prev.id, boundary.next.id, { ...base, role: 'tail' }, { ...base, role: 'head' });
+  return boundaryResult(boundary, rel, {
+    ok: true, reused: false, width: check.width, height: check.height,
+    aspect: check.aspect, source, extracted_path: extractedRel,
+  });
+}
+
 /**
  * Compare a shot's extracted boundary frames against the planned keyframe targets.
  * 尾帧目标会额外校验“出镜前约 0.6s 的一帧”：H3 fl2va 把尾帧锚在最后一帧，
