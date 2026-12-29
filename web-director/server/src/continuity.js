@@ -104,7 +104,7 @@ export async function assessBoundaryCompatibility(fileA, fileB, opts = {}) {
 
 /**
  * 决定某镜头的衔接模式：
- * - strict：首帧=入镜边界、尾帧=出镜边界（仅当两图构图兼容且时长足够）
+ * - strict：有入镜边界锚首帧、有出镜边界锚尾帧（仅当边界构图兼容且时长足够；首镜无入镜边界时也可仅锚尾帧）
  * - chain：只锚定首帧（优先上一镜成片尾帧），不钉尾帧，下一镜顺势承接
  * - free：不钉首尾帧
  * 纯函数，便于测试与复用。
@@ -119,7 +119,7 @@ export function decideSeamMode({
   if (requested === 'free') return { mode: 'free', reason: 'explicit_free', tailGuideFrames: 0 };
   const compatible = compatibility != null && compatibility >= cfg.strictCompatibility;
   // 显式严格模式尊重用户选择，只按边界兼容性降级；自动模式还要求时长足够容纳双端锚定。
-  const canStrict = hasIncomingBoundary && compatible
+  const canStrict = (hasIncomingBoundary || hasOutgoingBoundary) && compatible
     && (requested === 'strict' || Number(durationSec) >= 5);
   if (requested === 'strict') {
     if (canStrict) return { mode: 'strict', reason: 'explicit_strict_compatible', tailGuideFrames: cfg.tailGuideFrames };

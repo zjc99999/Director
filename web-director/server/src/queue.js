@@ -480,10 +480,12 @@ async function execute(task, params) {
       });
       const threshold = config.threshold;
       const maxAttempts = 1 + config.retries;
-      // 无出镜边界时只校验入镜锚点自身，不应因缺少尾帧而被误判为“首尾边界不兼容”。
+      // 无出镜边界时只校验入镜锚点自身；首镜无入镜边界但有出镜边界时，允许仅锚尾帧进入 strict。
       const compatibility = plannedFirstAbs
         ? await continuity.assessBoundaryCompatibility(plannedLastAbs || plannedFirstAbs, plannedFirstAbs, { threshold: config.strictCompatibility })
-        : { compatibility: null, compatible: false, reason: 'boundary_missing' };
+        : plannedLastAbs
+          ? { compatibility: 1, compatible: true, reason: 'outgoing_boundary_only' }
+          : { compatibility: null, compatible: false, reason: 'boundary_missing' };
       const initialDecision = continuity.decideSeamMode({
         config,
         explicitMode: params.seam_mode || setup.seam_mode || '',

@@ -55,6 +55,15 @@ test('decideSeamMode：边界兼容时双端锚定，不兼容时自动降级单
   assert.equal(free.mode, 'free');
 });
 
+test('decideSeamMode：首镜无入镜边界但有出镜边界时仍可双端锚定（锚尾帧）', () => {
+  const firstShot = continuity.decideSeamMode({
+    config: configure({ preset: 'strict' }), hasIncomingBoundary: false, hasOutgoingBoundary: true,
+    hasPrevVideo: false, compatibility: 1, durationSec: 8,
+  });
+  assert.equal(firstShot.mode, 'strict');
+  assert.equal(firstShot.tailGuideFrames, 22);
+});
+
 test('combineContinuityCheck：边界通过但中途跳变仍判 fail，降级模式只报平滑度', () => {
   const boundary = { status: 'pass', passed: true, score: 0.98, threshold: 0.72, targets: [], reason: '' };
   const badSmooth = { status: 'fail', passed: false, score: 0.41, threshold: 0.65, samples: 7, reason: 'mid_shot_jump' };
