@@ -96,6 +96,17 @@ test('边界 ID 稳定，提示词只锁定上一镜结束瞬间，不提前泄�
   assert.notEqual(a2.prompt, a.prompt);
 });
 
+test('首态/中段/尾态写法只取尾态收尾结果，不把入场与过程动作写进单幅边界帧', () => {
+  const studio = makeStudio();
+  studio.shots[0].visual = '首态：林夏自左侧走入雨夜街道。中段：林夏停在街角抬头看灯。尾态：林夏背对镜头站在街角，右手扶着伞柄。冷青灰不变，暖光尚未出现。';
+  const [a] = kf.listBoundaries(studio, 'ep1');
+  assert.match(a.prompt, /林夏背对镜头站在街角，右手扶着伞柄/);
+  assert.doesNotMatch(a.prompt, /自左侧走入雨夜街道/);
+  assert.doesNotMatch(a.prompt, /停在街角抬头看灯/);
+  assert.doesNotMatch(a.prompt, /禁止把同一角色重复画成两个或更多/);
+  assert.match(a.prompt, /同一角色在画面中只出现一次/);
+});
+
 test('evaluateShotContinuity：无目标跳过，达标通过，低分失败，比较异常为 error', async () => {
   const skipped = await kf.evaluateShotContinuity({ targets: [] });
   assert.equal(skipped.status, 'skipped');

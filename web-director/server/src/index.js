@@ -470,8 +470,13 @@ app.post('/api/projects/:id/keyframes/generate', async (req, reply) => {
   const b = req.body || {};
   const episodeId = b.episode_id || '';
   const force = Boolean(b.force);
-  const preview = kf.summarizeBoundaries(studio, episodeId, req.params.id);
-  if (!preview.length) return bad(reply, '当前分集没有开启「接上一镜」的连续镜头边界', 400);
+  let preview = kf.summarizeBoundaries(studio, episodeId, req.params.id);
+  const boundaryIds = Array.isArray(b.boundary_ids) ? b.boundary_ids.filter(Boolean) : [];
+  const prevId = String(b.prev_shot_id || '').trim();
+  const nextId = String(b.next_shot_id || '').trim();
+  if (boundaryIds.length) preview = preview.filter(x => boundaryIds.includes(x.id));
+  else if (prevId && nextId) preview = preview.filter(x => x.prev_shot_id === prevId && x.next_shot_id === nextId);
+  if (!preview.length) return bad(reply, '当前分集没有匹配的连续镜头边界', 400);
   const queued = [];
   const skipped = [];
   for (const boundary of preview) {

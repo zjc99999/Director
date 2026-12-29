@@ -210,12 +210,18 @@
                   <div class="dm-frame-card__cap">入镜边界关键帧 · 镜 {{ incomingBoundary(s).prev_number }} → 本镜 · {{ incomingBoundary(s).ready ? '已就绪' : '待生成' }}</div>
                   <img v-if="incomingBoundary(s).ready && incomingBoundary(s).path" :src="mediaUrl(incomingBoundary(s).path)" alt="入镜边界关键帧" />
                   <div v-else class="dm-frame-card__empty">待生成</div>
+                  <el-button class="dm-frame-card__regen" size="small" link type="primary"
+                    :loading="regeneratingBoundary === incomingBoundary(s).id"
+                    @click.stop="regenerateBoundary(incomingBoundary(s))">仅重生成</el-button>
                 </div>
                 <div v-if="outgoingBoundary(s)" class="dm-frame-card" :class="{ 'is-pending': !outgoingBoundary(s).ready }"
                   :title="outgoingBoundary(s).ready ? '点击预览出镜边界关键帧' : '出镜边界关键帧尚未生成'" @click="previewBoundary(outgoingBoundary(s))">
                   <div class="dm-frame-card__cap">出镜边界关键帧 · 本镜 → 镜 {{ outgoingBoundary(s).next_number }} · {{ outgoingBoundary(s).ready ? '已就绪' : '待生成' }}</div>
                   <img v-if="outgoingBoundary(s).ready && outgoingBoundary(s).path" :src="mediaUrl(outgoingBoundary(s).path)" alt="出镜边界关键帧" />
                   <div v-else class="dm-frame-card__empty">待生成</div>
+                  <el-button class="dm-frame-card__regen" size="small" link type="primary"
+                    :loading="regeneratingBoundary === outgoingBoundary(s).id"
+                    @click.stop="regenerateBoundary(outgoingBoundary(s))">仅重生成</el-button>
                 </div>
               </div>
               <div class="dm-shot__refs">
@@ -293,6 +299,7 @@ const histKind = ref('prompt');
 const histShot = ref(null);
 const histRows = ref([]);
 const keyframes = ref({ boundaries: [], count: 0, ready: 0, defaults: { threshold: 0.72, retries: 2 } });
+const regeneratingBoundary = ref('');
 const keyframeBusy = ref(false);
 const checkBusy = ref({});
 const acceptBusy = ref({});
@@ -597,6 +604,31 @@ async function generateKeyframes() {
     ElMessage.error('生成边界关键帧失败：' + (e.response?.data?.error || e.message));
   } finally {
     keyframeBusy.value = false;
+    finishProgress();
+  }
+}
+
+async function regenerateBoundary(boundary) {
+  if (!boundary || !project.value || !episodeId.value || regeneratingBoundary.value) return;
+  const pid = project.value.id;
+  regeneratingBoundary.value = boundary.id;
+  startProgress({ label: '重生成边界关键帧', phase: `正在仅重生成镜 ${boundary.prev_number} → 镜 ${boundary.next_number} 的边界关键帧…` });
+  try {
+    const r = await api.post(`/api/projects/${pid}/keyframes/generate`, {
+      episode_id: episodeId.value,
+      prev_shot_id: boundary.prev_shot_id,
+      next_shot_id: boundary.next_shot_id,
+      force: true,
+    });
+    updateProgress({ total: r.task_ids?.length || 1 });
+    await waitTasks(r.task_ids || [], pid, '边界关键帧');
+    await loadKeyframes();
+    await load();
+    ElMessage.success(`镜 ${boundary.prev_number} → 镜 ${boundary.next_number} 的边界关键帧已重新生成，其他边界不受影响`);
+  } catch (e) {
+    ElMessage.error('重生成该边界关键帧失败：' + (e.response?.data?.error || e.message));
+  } finally {
+    regeneratingBoundary.value = '';
     finishProgress();
   }
 }
@@ -931,6 +963,7 @@ onMounted(load);
 .dm-frame-card__cap { font-size: 11px; color: var(--dm-muted, #aaa); padding: 3px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dm-frame-card img { display: block; width: 100%; height: 86px; object-fit: cover; }
 .dm-frame-card__empty { height: 86px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--dm-muted, #888); }
+.dm-frame-card__regen { display: block; width: 100%; font-size: 11px; height: 22px; }
 .dm-shot__continuity { font-size: 12px; line-height: 1.5; margin-top: 4px; }
 .dm-shot__check { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 6px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--dm-border, #2b2b2b); border-left-width: 3px; font-size: 12px; line-height: 1.5; }
 .dm-shot__check-text { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }

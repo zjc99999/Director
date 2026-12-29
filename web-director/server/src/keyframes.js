@@ -45,10 +45,10 @@ function shotPromptText(shot) {
   return String(shot?.visual || shot?.prompt?.prompt || shot?.prompt || shot?.setup?.title || '').trim();
 }
 
-/** visual 常用“0–3s：…。6–8s：…”描述整镜动作；边界帧需要开场构图锚点与收尾瞬间。 */
+/** visual 常用“0–3s：…”或“首态：…中段：…尾态：…”描述整镜动作；边界帧需要开场构图锚点与收尾瞬间。 */
 function beatTexts(shot) {
   const raw = shotPromptText(shot);
-  const re = /(?:^|[。；\n])\s*\d+(?:\.\d+)?\s*(?:s|秒)?\s*[–—~～至到-]\s*\d+(?:\.\d+)?\s*(?:s|秒)?\s*[：:]\s*/g;
+  const re = /(?:^|[。；\n])\s*(?:\d+(?:\.\d+)?\s*(?:s|秒)?\s*[–—~～至到-]\s*\d+(?:\.\d+)?\s*(?:s|秒)?\s*[：:]|(?:首态|起始|开始|前段|中段|尾态|结尾|结束)\s*[：:])\s*/g;
   const hits = [];
   let m;
   while ((m = re.exec(raw))) hits.push({ contentStart: m.index + m[0].length, start: m.index });
@@ -63,6 +63,9 @@ function finalBeatText(shot) {
 }
 
 function openingBeatText(shot) {
+  // 「首态：…中段：…尾态：…」本身就含入场与过程动作；场景/机位锚点已由场景资产锁定，
+  // 再把首态写进提示词会让单幅图同时出现入场姿态与收尾姿态（典型表现为角色重复）。
+  if (/(?:^|[。；\n])\s*(?:首态|起始|开始|前段)\s*[：:]/.test(shotPromptText(shot))) return '';
   const beats = beatTexts(shot);
   return beats.length > 1 ? beats[0].slice(0, 260) : '';
 }
@@ -77,7 +80,12 @@ function identityLocks(studio, shots) {
       const a = assets.get(id);
       if (!a) continue;
       seen.add(id);
-      const lock = String(a.extra?.identityLock || a.attrs?.identityLock || a.description || a.image_prompt || '').trim().slice(0, 140);
+      let lock = String(a.extra?.identityLock || a.attrs?.identityLock || a.description || a.image_prompt || '').trim();
+      // 资产图常是四格定妆卡：只取角色外观描述，避免把「四格/多格/两种状态」写进单幅边界帧。
+      if (!a.extra?.identityLock && !a.attrs?.identityLock && !a.description && /四格|多格|定妆卡|版面为/.test(lock)) {
+        lock = lock.replace(/【[^】]*】/g, '').split(/版面为|负面词|两种状态/)[0].trim();
+      }
+      lock = lock.slice(0, 140);
       const noun = a.type === 'character' ? '角色' : a.type === 'scene' ? '场景' : a.type === 'prop' ? '道具' : '资产';
       parts.push(`${noun}「${a.name}」${lock ? '（' + lock + '）' : ''}`);
     }
@@ -98,11 +106,12 @@ export function buildBoundaryKeyframePrompt(studio, prev, next) {
     '一幅完整的电影画面静帧，横向 16:9 宽银幕构图；全幅只有一个连续场景、一个机位、一个瞬间，不是分镜表、不是多张剧照。',
     '画面必须是一张普通的单幅横图；禁止四格/多格拼图、漫画格、故事板、上下分屏、左右分屏、画中画，禁止文字、水印和边框。',
     `项目整体风格：${String(project.style_lock || project.name || '电影感写实').slice(0, 300)}。`,
+    '项目风格只约束画风与笔触；光线阶段与色调以本镜收尾描述为准（例如写明暖光尚未出现时，不得提前加入灯光或暖光晕）。',
     locks.length ? `身份、服装、道具与场景布局锁定：${locks.join('；')}。` : '',
     openingBeatText(prev) ? `先沿用第 ${prev.number ?? '?'} 镜开场已确立的场景、构图、机位、站位区域与光线色调（仅作场景/机位锚点，不是要画的动作）：${openingBeatText(prev)}。` : '',
     `以第 ${prev.number ?? '?'} 镜（上一镜）的画面为准，生成它结束瞬间的“边界关键帧”，这一张图也将是下一镜（第 ${next?.number ?? '?'} 镜）的开头画面。收尾阶段只画最后一个瞬间的最终状态：${finalBeatText(prev)}。把此前拍的动作收束为静止结果，不要画出完整动作过程。`,
     '只画这一镜收尾时已经出现在画面中的角色、道具与场景状态。下一镜才登场的角色、物件、后续动作和尚未发生的剧情不得提前出现，也不要把下一镜的镜头角度或站位拼进来。',
-    '同一角色在画面中只出现一次；禁止把同一角色重复画成两个或更多，禁止连续动作分解、时间切片或把前后不同阶段的身体姿态拼进同一张图。画面应停留在一个自然、稳定的收尾瞬间，便于下一镜从同一画面继续运动。',
+    '同一角色在画面中只出现一次，以收尾瞬间的单一姿态呈现；画面只描绘这一个时刻，不叠加动作过程或前后不同阶段的姿态。画面应停留在一个自然、稳定的收尾瞬间，便于下一镜从同一画面继续运动。',
     '角色外貌、服装、发型、道具、年龄感、场景布局、光线方向与色调必须与本镜一致；只输出一幅完整画面，不切换场景或机位。',
     '最终成品是单张 16:9 横幅剧照，宽高比约 1.78:1，画面铺满整张图；不是竖向长图、不是多格拼图、不是两半拼接。',
   ];
