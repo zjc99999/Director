@@ -28,8 +28,24 @@
       <span class="dm-muted">共 {{ shots.length }} 镜 · 已选 {{ checked.length }}</span>
     </div>
     <div class="dm-board-tip dm-muted">
-      连续镜头：开启「接上一镜」后，请按镜号顺序生成。生成时会优先自动抽取上一镜成片的最后一帧作为本镜首帧；
-      上一镜未生成或抽帧失败时回退到本镜手动首帧 / 场景参考图，并在镜头卡片中标注原因。
+      连续镜头：开启「接上一镜」后，可先点「生成边界关键帧」预生成两镜共用的衔接画面（不依赖上一镜是否已出片）。
+      生成视频时，入镜首帧优先使用入镜边界关键帧、出镜尾帧使用出镜边界关键帧，并自动校验成片首尾与关键帧的相似度；未达阈值会自动重试（每次重试使用新种子），
+      仍不达标时保留相似度最高的候选成片，可在镜头卡片中重新校验或人工确认接受。边界关键帧不可用时自动回退到上一镜成片尾帧 / 手动首尾帧。
+    </div>
+
+    <div class="dm-p2-bar">
+      <b>连续性校验</b>
+      <el-tag size="small" :type="keyframes.count && keyframes.ready >= keyframes.count ? 'success' : 'info'" effect="plain">
+        边界关键帧 {{ keyframes.ready }} / {{ keyframes.count }}
+      </el-tag>
+      <el-button size="small" type="primary" plain :disabled="!keyframes.count || keyframeBusy" :loading="keyframeBusy" @click="generateKeyframes">
+        生成边界关键帧
+      </el-button>
+      <span class="dm-muted">相似度阈值</span>
+      <el-input-number v-model="consistencyThreshold" :min="0.1" :max="0.99" :step="0.01" :precision="2" size="small" controls-position="right" style="width:100px" />
+      <span class="dm-muted">自动重试</span>
+      <el-input-number v-model="maxRetries" :min="0" :max="4" :step="1" :precision="0" size="small" controls-position="right" style="width:88px" />
+      <span class="dm-muted">次（0 表示不重试，单镜最多生成 5 次）；相似度阈值越低越宽松</span>
     </div>
 
     <div v-if="!episodeId" class="dm-empty">请先在大纲阶段建立分集</div>
@@ -65,10 +81,11 @@
               <el-select v-model="s.setup.camera" size="small" style="width:140px" @change="save(s)">
                 <el-option v-for="x in cameras" :key="x" :label="x" :value="x" />
               </el-select>
-              <el-tooltip content="生成时自动抽取上一镜成片的最后一帧作为本镜首帧；请按镜号顺序生成，上一镜尚无成片时回退手动首帧" placement="top">
+              <el-tooltip content="入镜首帧优先使用两镜共用的边界关键帧；未预生成时自动抽取上一镜成片尾帧；都不可用时回退手动首帧 / 场景参考图" placement="top">
                 <el-checkbox v-model="s.setup.linkPrev" size="small" @change="save(s)">接上一镜</el-checkbox>
               </el-tooltip>
               <el-tag v-if="s.setup?.linkPrev" size="small" :type="linkState(s).type" effect="plain">{{ linkState(s).label }}</el-tag>
+              <el-tag v-if="checkState(s)" size="small" :type="checkState(s).type" effect="plain">{{ checkState(s).label }}</el-tag>
             </div>
             <div class="dm-label" style="margin-top:8px">对白 / 声景</div>
             <el-input v-model="s.dialogue" size="small" placeholder="对白" @blur="save(s)" />
@@ -76,6 +93,10 @@
             <div class="dm-shot__meta">
               <span class="dm-muted">转场</span>
               <el-input v-model="s.transition" size="small" style="width:90px" @blur="save(s)" />
+              <span class="dm-muted">转场秒</span>
+              <el-tooltip content="本镜作为转场终点时使用的时长（秒）；留空沿用成片导出弹窗里的默认转场时长，最大 1.5 秒且不超过相邻镜头时长的一半" placement="top">
+                <el-input-number v-model="s.setup.transitionSec" :min="0.1" :max="1.5" :step="0.1" :precision="1" size="small" controls-position="right" placeholder="默认" style="width:92px" @change="save(s)" />
+              </el-tooltip>
               <span class="dm-muted">出镜角色</span>
               <el-select v-model="s.character_ids" multiple size="small" style="width:200px" @change="save(s)">
                 <el-option v-for="a in assetsByType('character')" :key="a.id" :label="a.name" :value="a.id" />
@@ -152,6 +173,8 @@
                   <div class="dm-shot__video-actions">
                     <el-button size="small" link :loading="frameBusy[s.id + ':first']" @click="extractFrame(s, 'first')">抽取成片首帧</el-button>
                     <el-button size="small" link :loading="frameBusy[s.id + ':last']" @click="extractFrame(s, 'last')">抽取成片尾帧</el-button>
+                    <el-button v-if="!s.extra?.continuity_check && (incomingBoundary(s)?.ready || outgoingBoundary(s)?.ready)"
+                      size="small" link :loading="!!checkBusy[s.id]" @click="recheckShot(s)">按当前成片校验一致性</el-button>
                     <el-button size="small" link type="danger" @click="clearVideo(s)">清空成片</el-button>
                   </div>
                 </template>
@@ -169,14 +192,39 @@
                   <div v-else class="dm-frame-card__empty">暂无尾帧</div>
                 </div>
               </div>
+              <div v-if="incomingBoundary(s) || outgoingBoundary(s)" class="dm-shot__frames dm-shot__boundaries">
+                <div v-if="incomingBoundary(s)" class="dm-frame-card" :class="{ 'is-pending': !incomingBoundary(s).ready }"
+                  :title="incomingBoundary(s).ready ? '点击预览入镜边界关键帧' : '入镜边界关键帧尚未生成'" @click="previewBoundary(incomingBoundary(s))">
+                  <div class="dm-frame-card__cap">入镜边界关键帧 · 镜 {{ incomingBoundary(s).prev_number }} → 本镜 · {{ incomingBoundary(s).ready ? '已就绪' : '待生成' }}</div>
+                  <img v-if="incomingBoundary(s).ready && incomingBoundary(s).path" :src="mediaUrl(incomingBoundary(s).path)" alt="入镜边界关键帧" />
+                  <div v-else class="dm-frame-card__empty">待生成</div>
+                </div>
+                <div v-if="outgoingBoundary(s)" class="dm-frame-card" :class="{ 'is-pending': !outgoingBoundary(s).ready }"
+                  :title="outgoingBoundary(s).ready ? '点击预览出镜边界关键帧' : '出镜边界关键帧尚未生成'" @click="previewBoundary(outgoingBoundary(s))">
+                  <div class="dm-frame-card__cap">出镜边界关键帧 · 本镜 → 镜 {{ outgoingBoundary(s).next_number }} · {{ outgoingBoundary(s).ready ? '已就绪' : '待生成' }}</div>
+                  <img v-if="outgoingBoundary(s).ready && outgoingBoundary(s).path" :src="mediaUrl(outgoingBoundary(s).path)" alt="出镜边界关键帧" />
+                  <div v-else class="dm-frame-card__empty">待生成</div>
+                </div>
+              </div>
               <div class="dm-shot__refs">
                 <span class="dm-muted">首帧参考</span>
                 <el-input v-model="s.start_image" size="small"
-                  :placeholder="s.setup?.linkPrev ? '留空即可；上一镜无成片时回退到此首帧 / 场景图' : 'URL / 媒体库路径（可留空，回退场景参考图）'" @blur="save(s)" />
+                  :placeholder="s.setup?.linkPrev ? '留空即可；边界关键帧 / 上一镜尾帧不可用时回退到此首帧 / 场景图' : 'URL / 媒体库路径（可留空，回退场景参考图）'" @blur="save(s)" />
                 <span class="dm-muted">尾帧参考</span>
                 <el-input v-model="s.end_image" size="small" placeholder="URL / 媒体库路径（可选，仅支持尾帧参数的工作流生效）" @blur="save(s)" />
               </div>
               <div v-if="continuityText(s)" class="dm-shot__continuity dm-muted">{{ continuityText(s) }}</div>
+              <div v-if="s.extra?.continuity_check" class="dm-shot__check" :class="'is-' + s.extra.continuity_check.status">
+                <div class="dm-shot__check-text">
+                  <b>边界一致性校验</b>
+                  <span>{{ continuityCheckText(s) }}</span>
+                </div>
+                <div class="dm-shot__check-actions">
+                  <el-button size="small" link type="primary" :loading="!!checkBusy[s.id]" :disabled="!s.video_url" @click="recheckShot(s)">重新校验</el-button>
+                  <el-button v-if="['fail', 'error'].includes(s.extra.continuity_check.status)" size="small" link type="warning"
+                    :loading="!!acceptBusy[s.id]" :disabled="!s.video_url" @click="acceptShot(s)">接受本次成片</el-button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -232,6 +280,13 @@ const histVisible = ref(false);
 const histKind = ref('prompt');
 const histShot = ref(null);
 const histRows = ref([]);
+const keyframes = ref({ boundaries: [], count: 0, ready: 0, defaults: { threshold: 0.72, retries: 2 } });
+const keyframeBusy = ref(false);
+const checkBusy = ref({});
+const acceptBusy = ref({});
+const consistencyThreshold = ref(0.72);
+const maxRetries = ref(2);
+let p2PrefsProject = '';
 
 const modes = [
   { key: 't2v', label: '文生视频' },
@@ -276,7 +331,11 @@ function linkState(s) {
   if (!s.setup?.linkPrev) return { type: 'info', label: '' };
   const c = s.extra?.continuity;
   if (!c || !c.enabled) return { type: 'info', label: '待生成时衔接' };
-  if (c.status === 'linked') return { type: 'success', label: `已衔接镜 ${c.prev_shot_number || ''} 尾帧` };
+  if (c.status === 'linked') {
+    return c.source === 'boundary_keyframe'
+      ? { type: 'success', label: `已接边界关键帧（镜 ${c.prev_shot_number || ''}→本镜）` }
+      : { type: 'success', label: `已衔接镜 ${c.prev_shot_number || ''} 尾帧` };
+  }
   if (c.status === 'fallback_manual') return { type: 'warning', label: '已回退手动首帧：' + reasonLabel(c.reason) };
   return { type: 'info', label: '待生成时衔接' };
 }
@@ -284,7 +343,11 @@ function linkState(s) {
 function firstFrameCaption(s) {
   const c = s.extra?.continuity;
   if (s.setup?.linkPrev) {
-    if (c?.enabled && c.status === 'linked') return `自动衔接镜 ${c.prev_shot_number || ''} 尾帧`;
+    if (c?.enabled && c.status === 'linked') {
+      return c.source === 'boundary_keyframe'
+        ? `入镜边界关键帧（镜 ${c.prev_shot_number || ''}→本镜）`
+        : `自动衔接镜 ${c.prev_shot_number || ''} 尾帧`;
+    }
     return '生成时自动取上一镜尾帧';
   }
   return '手动 / 参考';
@@ -321,15 +384,171 @@ function frameApplyText(fi) {
 function continuityText(s) {
   if (!s.setup?.linkPrev) return '';
   const c = s.extra?.continuity;
-  if (!c || !c.enabled) return '已开启衔接：下次生成本镜时会自动抽取上一镜成片的最后一帧作为首帧。';
+  if (!c || !c.enabled) return '已开启衔接：下次生成本镜时会优先使用两镜共用的入镜边界关键帧；未预生成则自动抽取上一镜成片尾帧。';
   if (c.status === 'linked') {
     const fi = frameApplyText(c.frame_input);
+    if (c.source === 'boundary_keyframe') {
+      return `已用入镜边界关键帧（镜 ${c.prev_shot_number || '?'} → 本镜）作为本镜首帧${fi ? '；首尾帧参数：' + fi : ''}${c.boundary_id ? `；边界 ${c.boundary_id}` : ''}。`;
+    }
     return `已用第 ${c.prev_shot_number || '?'} 镜的成片尾帧作为本镜首帧${fi ? '；首尾帧参数：' + fi : ''}。`;
   }
   if (c.status === 'fallback_manual') {
-    return `上次生成未能取到上一镜尾帧（${reasonLabel(c.reason)}），已回退到本镜手动首帧 / 场景参考图。`;
+    return `上次生成未能取到边界关键帧或上一镜尾帧（${reasonLabel(c.reason)}），已回退到本镜手动首帧 / 场景参考图。`;
   }
   return '';
+}
+
+function incomingBoundary(s) { return keyframes.value.boundaries.find(b => b.next_shot_id === s.id) || null; }
+function outgoingBoundary(s) { return keyframes.value.boundaries.find(b => b.prev_shot_id === s.id) || null; }
+function previewBoundary(b) {
+  if (!b) return;
+  if (!b.ready || !b.path) { ElMessage.info('该边界关键帧尚未生成，请先点击「生成边界关键帧」'); return; }
+  mediaPreviewItem.value = { kind: 'image', name: `边界关键帧 · 镜 ${b.prev_number} → 镜 ${b.next_number}`, url: mediaUrl(b.path) };
+  mediaPreviewOpen.value = true;
+}
+
+function checkState(s) {
+  const c = s.extra?.continuity_check;
+  if (!c) return null;
+  if (c.status === 'pass') return { type: 'success', label: `边界一致通过${c.score != null ? ` · ${c.score}` : ''}` };
+  if (c.status === 'accepted') return { type: 'success', label: '人工已接受成片' };
+  if (c.status === 'fail') return { type: 'danger', label: `边界一致性未达标${c.score != null ? ` · ${c.score}` : ''}` };
+  if (c.status === 'error') return { type: 'warning', label: '一致性校验异常' };
+  return null;
+}
+function continuityCheckText(s) {
+  const c = s.extra?.continuity_check;
+  if (!c) return '';
+  const sc = c.score != null ? `相似度 ${c.score}` : '相似度 —';
+  const th = c.threshold != null ? `阈值 ${c.threshold}` : '阈值 —';
+  const at = c.attempts ? `；共生成 ${c.attempts}${c.max_attempts ? `/${c.max_attempts}` : ''} 次${c.auto_retried ? '（含自动重试）' : ''}` : '';
+  const targets = Array.isArray(c.targets) && c.targets.length
+    ? `；校验目标：${c.targets.map(t => `${t.role === 'head' ? '入镜' : '出镜'}${t.similarity != null ? ` ${t.similarity}` : ''}`).join('、')}` : '';
+  if (c.status === 'pass') return `通过：${sc} ≥ ${th}${at}${targets}。`;
+  if (c.status === 'accepted') return `人工已确认接受本次成片（原校验 ${sc}，${th}）${at}；人工确认仅记录决策，不会改动成片文件。`;
+  if (c.status === 'fail') return `未达标：${sc} < ${th}${at}${targets}。已保留本次得分最高的候选成片；可重新校验，或经人工确认后接受本次成片。`;
+  if (c.status === 'error') return `校验过程异常（${c.reason || 'compare_failed'}）${at}。成片已保留，可重新校验。`;
+  return '';
+}
+
+function p2StorageKey() { return 'director.consistency.' + (project.value?.id || 'default'); }
+function loadConsistencyPrefs() {
+  const d = keyframes.value.defaults || {};
+  try {
+    const raw = localStorage.getItem(p2StorageKey());
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (Number.isFinite(Number(p.threshold))) consistencyThreshold.value = Math.min(0.99, Math.max(0.1, Number(p.threshold)));
+      if (Number.isFinite(Number(p.retries))) maxRetries.value = Math.min(4, Math.max(0, Math.round(Number(p.retries))));
+      return;
+    }
+  } catch {}
+  consistencyThreshold.value = Number(d.threshold) || 0.72;
+  maxRetries.value = Number.isFinite(Number(d.retries)) ? Number(d.retries) : 2;
+}
+function saveConsistencyPrefs() {
+  try {
+    localStorage.setItem(p2StorageKey(), JSON.stringify({
+      threshold: Math.min(0.99, Math.max(0.1, Number(consistencyThreshold.value) || 0.72)),
+      retries: Math.min(4, Math.max(0, Math.round(Number(maxRetries.value) || 0))),
+    }));
+  } catch {}
+}
+watch([consistencyThreshold, maxRetries], saveConsistencyPrefs);
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function waitTasks(ids, pid, label) {
+  const wanted = new Set(ids);
+  const deadline = Date.now() + 20 * 60 * 1000;
+  while (Date.now() < deadline) {
+    const rows = await api.get('/api/tasks', { project_id: pid });
+    const mine = (rows || []).filter(t => wanted.has(t.id));
+    const done = mine.filter(t => ['completed', 'failed', 'cancelled'].includes(t.status)).length;
+    updateProgress({ phase: `${label}：已完成 ${done}/${ids.length}`, done });
+    const badTask = mine.find(t => t.status === 'failed' || t.status === 'cancelled');
+    if (badTask) throw new Error(badTask.error || badTask.detail || `${label}任务已取消`);
+    if (done >= ids.length) return;
+    await sleep(1200);
+  }
+  throw new Error(`${label}等待超时，请稍后刷新页面查看`);
+}
+
+async function loadKeyframes() {
+  if (!project.value || !episodeId.value) {
+    keyframes.value = { ...keyframes.value, boundaries: [], count: 0, ready: 0 };
+    return;
+  }
+  const pid = project.value.id;
+  try {
+    const r = await api.get(`/api/projects/${pid}/keyframes`, { episode_id: episodeId.value });
+    if (!project.value || project.value.id !== pid) return;
+    keyframes.value = {
+      boundaries: r.boundaries || [], count: Number(r.count) || 0, ready: Number(r.ready) || 0,
+      defaults: r.defaults || keyframes.value.defaults,
+    };
+  } catch (e) {
+    if (e.response?.status !== 404) ElMessage.warning('读取边界关键帧状态失败：' + (e.response?.data?.error || e.message));
+  }
+}
+
+async function generateKeyframes() {
+  if (!project.value || !episodeId.value || keyframeBusy.value) return;
+  const pid = project.value.id;
+  keyframeBusy.value = true;
+  startProgress({ label: '生成边界关键帧', phase: '正在提交关键帧任务…' });
+  try {
+    const r = await api.post(`/api/projects/${pid}/keyframes/generate`, { episode_id: episodeId.value });
+    if (!r.task_ids?.length) {
+      ElMessage.info(r.skipped ? `边界关键帧已全部就绪（${r.skipped} 个），本次无需重新生成` : '当前分集没有连续镜头边界');
+      return;
+    }
+    updateProgress({ total: r.task_ids.length });
+    await waitTasks(r.task_ids, pid, '边界关键帧');
+    await loadKeyframes();
+    await load();
+    ElMessage.success(`边界关键帧已就绪：本次生成 ${r.queued} 个，跳过已就绪 ${r.skipped} 个`);
+  } catch (e) {
+    ElMessage.error('生成边界关键帧失败：' + (e.response?.data?.error || e.message));
+  } finally {
+    keyframeBusy.value = false;
+    finishProgress();
+  }
+}
+
+async function recheckShot(s) {
+  if (checkBusy.value[s.id]) return;
+  checkBusy.value = { ...checkBusy.value, [s.id]: true };
+  try {
+    const r = await api.post(`/api/shots/${s.id}/continuity/check`, {});
+    if (r.extra) s.extra = r.extra;
+    else if (r.continuity_check) s.extra = { ...(s.extra || {}), continuity_check: r.continuity_check };
+    ElMessage.success('已按当前成片重新校验边界一致性');
+  } catch (e) {
+    ElMessage.error('重新校验失败：' + (e.response?.data?.error || e.message));
+  } finally {
+    checkBusy.value = { ...checkBusy.value, [s.id]: false };
+  }
+}
+
+async function acceptShot(s) {
+  try {
+    await ElMessageBox.confirm('本次成片边界一致性校验未达标，确认接受这次成片吗？人工确认仅记录决策，不会改动成片文件。', '人工确认成片', {
+      type: 'warning', confirmButtonText: '接受本次成片', cancelButtonText: '取消',
+    });
+  } catch { return; }
+  if (acceptBusy.value[s.id]) return;
+  acceptBusy.value = { ...acceptBusy.value, [s.id]: true };
+  try {
+    const r = await api.post(`/api/shots/${s.id}/continuity/accept`, {});
+    if (r.extra) s.extra = r.extra;
+    else if (r.continuity_check) s.extra = { ...(s.extra || {}), continuity_check: r.continuity_check };
+    ElMessage.success('已人工确认接受本次成片');
+    await store.openProject(project.value.id);
+  } catch (e) {
+    ElMessage.error('人工确认失败：' + (e.response?.data?.error || e.message));
+  } finally {
+    acceptBusy.value = { ...acceptBusy.value, [s.id]: false };
+  }
 }
 
 function previewFrame(s, which) {
@@ -394,9 +613,14 @@ function toggleCheck(id, v) {
 
 async function load() {
   if (!episodeId.value && episodes.value.length) episodeId.value = episodes.value[0].id;
-  if (!project.value || !episodeId.value) { shots.value = []; return; }
+  if (!project.value || !episodeId.value) {
+    shots.value = [];
+    keyframes.value = { ...keyframes.value, boundaries: [], count: 0, ready: 0 };
+    return;
+  }
   store.activeEpisodeId = episodeId.value;
   const rows = await api.get(`/api/projects/${project.value.id}/shots`, { episode_id: episodeId.value });
+  if (!project.value) return;
   for (const s of rows) {
     if (!promptMode.value[s.id]) promptMode.value[s.id] = s.prompt?.h3 ? 'h3' : 'raw';
     s.prompt = Object.assign({ prompt: '', negative_prompt: '', h3: '', frame_prompt: '' }, s.prompt || {});
@@ -408,6 +632,11 @@ async function load() {
   }
   shots.value = rows;
   checked.value = checked.value.filter(id => rows.some(s => s.id === id));
+  await loadKeyframes();
+  if (p2PrefsProject !== project.value.id) {
+    p2PrefsProject = project.value.id;
+    loadConsistencyPrefs();
+  }
 }
 
 async function save(s) {
@@ -479,11 +708,20 @@ async function mergeChecked() {
 async function enqueue(ids) {
   genBusy.value = true;
   try {
-    await runBatch({ kind: 'shot_video', project_id: project.value.id, episode_id: episodeId.value, shot_ids: ids }, (b) => {
+    const threshold = Math.min(0.99, Math.max(0.1, Number(consistencyThreshold.value) || 0.72));
+    const retries = Math.min(4, Math.max(0, Math.round(Number(maxRetries.value) || 0)));
+    await runBatch({
+      kind: 'shot_video', project_id: project.value.id, episode_id: episodeId.value, shot_ids: ids,
+      consistency_threshold: threshold, max_retries: retries,
+    }, async (b) => {
       const ok = b.items.filter(x => x.status === 'completed').length;
       ElMessage[b.status === 'cancelled' || b.failed ? 'warning' : 'success'](
         b.status === 'cancelled' ? `镜头视频已取消，已完成 ${ok}/${b.total} 项`
           : `镜头视频完成：${ok}/${b.total} 成功${b.failed ? `，${b.failed} 失败` : ''}`);
+      try {
+        await load();
+        if (project.value) await store.openProject(project.value.id);
+      } catch {}
     });
   } catch (e) { ElMessage.error(e.response?.data?.error || e.message); }
   finally { genBusy.value = false; }
@@ -551,7 +789,7 @@ async function unconfirmStage() {
 }
 function clearVideo(s) {
   s.extra = {
-    ...(s.extra || {}), video_path: '', tail_frame: '', head_frame: '', tail_frame_video: '',
+    ...(s.extra || {}), video_path: '', tail_frame: '', head_frame: '', tail_frame_video: '', continuity_check: null,
   };
   s.video_url = '';
   save(s);
@@ -583,6 +821,8 @@ onMounted(load);
 .dm-stage__actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .dm-board-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid var(--dm-border, #2b2b2b); border-radius: 8px; }
 .dm-board-tip { font-size: 12px; line-height: 1.6; padding: 0 2px; }
+.dm-p2-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; font-size: 12px; border: 1px dashed var(--dm-border, #2b2b2b); border-radius: 8px; }
+.dm-p2-bar b { color: var(--dm-menu, #e8c98a); }
 .dm-empty { padding: 40px; text-align: center; color: var(--dm-muted, #888); }
 .dm-shot { border: 1px solid var(--dm-border, #2b2b2b); border-radius: 8px; background: var(--dm-card, #1b1b1b); margin-bottom: 12px; }
 .dm-shot.is-checked { border-color: rgba(232,201,138,.6); }
@@ -599,11 +839,20 @@ onMounted(load);
 .dm-shot__video video { max-width: 260px; max-height: 150px; border-radius: 6px; background: #000; }
 .dm-shot__video-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
 .dm-shot__frames { display: flex; gap: 8px; margin-top: 8px; }
+.dm-shot__boundaries { flex-wrap: wrap; }
 .dm-frame-card { width: 156px; border: 1px solid var(--dm-border, #2b2b2b); border-radius: 6px; overflow: hidden; background: #111; cursor: zoom-in; }
+.dm-frame-card.is-pending { cursor: default; border-style: dashed; opacity: .75; }
 .dm-frame-card__cap { font-size: 11px; color: var(--dm-muted, #aaa); padding: 3px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dm-frame-card img { display: block; width: 100%; height: 86px; object-fit: cover; }
 .dm-frame-card__empty { height: 86px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--dm-muted, #888); }
 .dm-shot__continuity { font-size: 12px; line-height: 1.5; margin-top: 4px; }
+.dm-shot__check { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 6px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--dm-border, #2b2b2b); border-left-width: 3px; font-size: 12px; line-height: 1.5; }
+.dm-shot__check-text { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.dm-shot__check-text b { white-space: nowrap; }
+.dm-shot__check-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.dm-shot__check.is-pass, .dm-shot__check.is-accepted { border-left-color: #67c23a; background: rgba(103, 194, 58, .06); }
+.dm-shot__check.is-fail { border-left-color: #f56c6c; background: rgba(245, 108, 108, .07); }
+.dm-shot__check.is-error { border-left-color: #e6a23c; background: rgba(230, 162, 60, .07); }
 .dm-shot__refs { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 .dm-shot__assets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .dm-asset-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--dm-border, #333); border-radius: 12px; font-size: 11px; }

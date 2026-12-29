@@ -101,9 +101,10 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 | `board-manager.js` | 镜头列表/保存/删除、集内重编号、合并镜头、设定/提示词历史与恢复 |
 | `agent.js` | `SKILLS` 技能目录、`listSkills/getSkill`、Agent 会话/消息、`runAgent`、`listProposals` |
 | `providers.js` | LLM 配置解析、多服务商选项、`llmChat`/模型列表/连通性测试、JSON 抽取、`contextSummary`、`llmGenerate`、`localGenerate` |
-| `queue.js` | 串行任务队列；任务类型 `storyboard`、`asset_image`、`asset_audio`、`shot_video`、`episode_export`；对白 TTS 缓存与混音；`shot_video` 内实现接上一镜尾帧抽取、按引擎传递首/尾帧、生成后首/尾帧抽取与 `extra.continuity` / `extra.frame_input` 记录；`episode_export` 透传 `use_transitions` / `transition_duration`；取消与恢复 |
+| `queue.js` | 串行任务队列；任务类型 `storyboard`、`asset_image`、`asset_audio`、`shot_video`、`episode_export`、`keyframe_generate`；对白 TTS 缓存与混音；`shot_video` 内按需生成边界关键帧、按优先级选择首/尾帧（入镜边界关键帧 > 上一镜尾帧 > 手动首帧；出镜边界关键帧 > 手动尾帧）、按引擎传递首/尾帧、生成后首/尾帧抽取与 `extra.continuity` / `extra.frame_input` 记录；P2 一致性校验循环（阈值、种子递增重试、保留最佳候选）并写入 `extra.continuity_check`；`episode_export` 透传 `use_transitions` / `transition_duration`；取消与恢复 |
 | `batch-runner.js` | 批量类型 `asset_prompt`、`shot_prompt`、`asset_image`、`asset_audio`、`shot_video`；SSE 事件、取消、防重复运行、逐项产出 |
-| `media.js` | 离线 SVG 渲染与播放器、ComfyUI 图片/音频/视频（视频支持首/尾帧上传并注入暴露参数）、Tela 视频、H3 直连视频（首/尾帧 data URL）、媒体能力探测、栅格化、`extractVideoFrame` / `frameAsDataUrl`、`parseTransition` / `transitionPlan`、ffmpeg 合成（硬切拼接 + xfade/acrossfade 转场）与混音 |
+| `media.js` | 离线 SVG 渲染与播放器、ComfyUI 图片/音频/视频（视频支持首/尾帧上传并注入暴露参数）、Tela 视频、H3 直连视频（首/尾帧 data URL）、媒体能力探测、栅格化、`extractVideoFrame` / `frameAsDataUrl`、`compareImageSimilarity`（降采样 RGB24 像素 MAE 相似度）、`parseTransition` / `transitionPlan`、ffmpeg 合成（硬切拼接 + xfade/acrossfade 转场）与混音 |
+| `keyframes.js` | 共用边界关键帧与一致性：`DEFAULT_CONSISTENCY_THRESHOLD=0.72` / `DEFAULT_CONSISTENCY_RETRIES=2` / `MAX_CONSISTENCY_ATTEMPTS=5`、`normalizeThreshold/normalizeRetries`、`buildBoundaryKeyframePrompt`、`listBoundaries`（按集分组排序）、`boundaryStatus` / `summarizeBoundaries`、`resolveShotKeyframeTargets`、`ensureBoundaryKeyframe`、`evaluateShotContinuity`、`recheckShotContinuity`、`acceptShotContinuity` |
 | `platform-settings.js` | 原平台设置库读写与自动备份、服务商增删改/默认项、工作流导入与图编辑、Tela 自动启动、连接测试、模型拉取、音色列表同步 |
 | `audio-normalize.js` | 媒体 URL 规整与音频提示词规范化 |
 | `system.js` | 驱动器列表、目录浏览、新建目录、在资源管理器打开 |
@@ -128,8 +129,8 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 | `views/ProjectLayout.vue` | 项目壳：阶段侧栏/进度、顶栏、阶段确认/取消、提供 `directorStage` 上下文与 Agent 打开入口 |
 | `views/Topic.vue` / `Outline.vue` / `Script.vue` | 选题编辑、大纲编辑（分集）、剧本场次编辑与确认 |
 | `views/Assets.vue` | 资产分类标签、卡片/详情/JSON 属性、提示词与图片生成、锁定、上传、音色与音频库、批量操作 |
-| `views/Board.vue` | 分镜编辑、设定/提示词预览与历史、加镜/删除/合并、批量提示词/视频、接上一镜与衔接状态、首/尾帧预览与抽取成片首/尾帧、导出导演包 |
-| `views/Pack.vue` / `Cut.vue` | 导演包列表/导出/预览/下载；成片预览、时间轴、导出（启用转场与默认转场时长、逐镜转场与预计时长）与导出记录 |
+| `views/Board.vue` | 分镜编辑、设定/提示词预览与历史、加镜/删除/合并、批量提示词/视频、接上一镜与衔接状态、边界关键帧状态/预生成/卡片预览、入镜/出镜关键帧预览卡、一致性阈值与自动重试次数（按项目 localStorage 记忆）、镜头卡片的一致性标签/重新校验/接受本次成片、单镜转场秒、首/尾帧预览与抽取成片首/尾帧、导出导演包 |
+| `views/Pack.vue` / `Cut.vue` | 导演包列表/导出/预览/下载；成片预览、时间轴、导出（启用转场与默认转场时长、逐镜转场/自定义转场秒标注与预计时长）与导出记录 |
 | `views/Stages.vue` | 阶段会话/Agent 对话记录页 |
 | `views/Tasks.vue` | 任务中心列表 |
 | `views/ProjectSettings.vue` / `Settings.vue` | 项目参数/工作区/封面等；系统设置（通用、工作空间、Agent、图片/音频/音乐/视频服务、运行状态） |
@@ -156,6 +157,7 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 | 阶段/文档 | `PUT /api/projects/:id/topic|outline`、`PUT /api/projects/:id/meta`、`PUT /api/projects/:id/outline-episodes`、`PUT/DELETE /api/outline-episodes/:projectId(/:number)`、`PUT /api/topic/:projectId`、`PUT /api/outline/:projectId`、`PUT /api/meta/:projectId`、`PUT /api/outline-episodes/:projectId`（兼容路由）、`PUT /api/projects/:id/episodes/reconcile`、`POST /api/projects/:id/script/confirm`、`POST /api/projects/:id/stage-status`、`GET/PUT/DELETE` `/api/episodes`、`GET /api/scenes` 不存在；场景读取走 `GET /api/projects/:id/scenes`，写操作为 `POST /api/scenes`、`PUT/DELETE /api/scenes/:id`。契约读取为 `GET /api/stage-contracts/:projectId`，写入为 `PUT /api/stage-contracts/:projectId/:stage` |
 | 资产 | `GET /api/projects/:id/assets`、`GET/PUT/POST/DELETE /api/assets(/:id)`、`POST /api/projects/:id/assets/lock|unlock`、`POST /api/projects/:id/assets/generate-all-images`、`POST /api/assets/:id/duplicate|generate-image|bind-voice|generate-audio|image-history/:hid/restore`、`GET /api/assets/:id/image-history|profile-history` |
 | 分镜 | `GET /api/projects/:id/shots`、`GET /api/projects/:id/episodes/:eid/shots`、`POST /api/shots`、`PUT/DELETE /api/shots/:id`、`GET /api/shots/:id/setup`、`POST /api/shots/:id/extract-frame`（body `{which:"first"|"last"}`，从本镜成片重新抽取首/尾帧并写回 `extra.head_frame` / `extra.tail_frame`）、`POST /api/shots/merge`、`POST /api/shots/:id/history/:kind/:hid/restore`、`POST /api/projects/:id/board/confirm`、`POST /api/projects/:id/shots/generate` |
+| 边界关键帧与一致性（P2） | `GET /api/projects/:id/keyframes?episode_id=`（当前集边界摘要、计数与默认阈值/重试次数）、`POST /api/projects/:id/keyframes/generate`（body `{episode_id, force?}`；已就绪跳过并返回 `queued/skipped/task_ids`，`force=true` 重新生成）、`POST /api/shots/:id/continuity/recheck`（按当前成片重抽首/尾帧并重新校验）、`POST /api/shots/:id/continuity/accept`（人工接受当前成片） |
 | Agent | `GET /api/agents/skills`、`GET/POST /api/agents/sessions`、`POST /api/agents/sessions/:id/rename`、`DELETE /api/agents/sessions/:id`、`GET /api/agents/sessions/:id/messages`、`POST /api/agents/:sessionId/chat`、`POST /api/agents/generate`、`GET /api/agents/records` |
 | 提案 | `GET /api/proposals`、`GET /api/proposals/:id`、`POST /api/proposals/:id/apply`、`POST /api/proposals/:id/reject` |
 | 任务 | `GET/POST /api/tasks`、`GET /api/tasks/stats`、`POST /api/tasks/:id/cancel`、`GET /api/tasks/stream`（SSE） |
@@ -167,6 +169,9 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 - `POST /api/projects/:id/cut/export` 创建 `episode_export` 任务，请求体可带 `episode_id`、`shot_ids`、`use_transitions`（默认 `true`，传 `false` 全部硬切）与 `transition_duration`（默认 `0.4` 秒）；前端仅允许勾选已有视频的镜头，`queue.js` 按 `shot_ids` 过滤镜头并传入 `ffmpegAssemble`。导出结果保存 `transitions`（每段 `{kind,duration}`）与 `duration_sec`。
 - 转场解析：`media.parseTransition(text)` 返回 `{kind, fallback?, ...}`；空值/硬切为 `cut`，未知非空文本回退 `fade`。`media.transitionPlan(shots,{useTransitions,transitionDuration})` 第一镜固定 `cut`；每镜优先采用 `shot.setup.transitionSec` / `shot.transition_sec`，否则用默认时长，并限制在 `min(前后镜时长/2, 1.5)` 内。前端弹窗估算使用同一规则。
 - 镜头衔接状态写入 `shot.extra.continuity`：`enabled`、`status`（`linked` / `fallback_manual` / `off`）、`reason`（`no_previous_shot` / `previous_video_missing` / `extract_failed`）、`prev_shot_id`、`prev_shot_number`、`frame_path`、`first_frame_path`、`last_frame_path`、`frame_input` 等；上一镜自动抽取的尾帧同时写回它的 `extra.tail_frame` / `extra.tail_frame_video` / `extra.tail_frame_at`。`frame_input` 记录请求引擎的首/尾帧是否实际注入（如 `{firstRequested,firstApplied,lastRequested,lastApplied}`）。
+- P2 边界关键帧写入上一镜 `extra.keyframe_tail` 与下一镜 `extra.keyframe_head`，二者是同一对象（`boundary_id/status/path/prompt_hash/prompt/backend/created_at/role/prev_shot_id/next_shot_id/...`）；`linkInfo.source==='boundary_keyframe'` 表示本次首帧来自边界关键帧。`shot_video` 入队参数除旧字段外支持 `consistency_threshold`（默认 0.72，clamp 0–1）与 `max_retries`（默认 2，clamp 0–4，最多尝试 5 次）；批量视频任务 `POST /api/batches`（kind=`shot_video`）同样可透传这两个字段，前端来源为分镜页顶部的「相似度阈值」「自动重试」设置。
+- 一致性结果写入 `shot.extra.continuity_check`：`status`（`pass` / `fail` / `error` / `skipped` / `accepted`）、`passed`、`score`（各目标相似度最小值，0–1）、`threshold`、`targets[]`（`role:head|tail`、`boundary_id`、`keyframe`、`extracted`、`similarity`、`passed`、可选 `error`）、`reason`、`attempts`、`max_attempts`、`auto_retried`、`attempt_log[]`（`attempt`、`video_path`、`status`、`score`）、`updated_at`。只有 `fail` 会触发自动重试且每次用新种子；`error` 不重试；任务始终保留最高分候选成片并标记结果。`POST /api/shots/:id/continuity/recheck` 返回 `{continuity_check, extra}` 并保留旧的 `attempts/max_attempts/auto_retried/attempt_log`，清空 `manual_decision`；`POST /api/shots/:id/continuity/accept` 仅在存在未跳过校验且已有成片时可用，写 `status='accepted'`, `passed=false`, `manual_decision='accepted'`，不改动视频文件。
+- 相似度算法：`media.compareImageSimilarity(fileA, fileB)` 用 ffmpeg 把两图按 area 缩放到 32×18 RGB24 后计算逐字节平均绝对误差，`similarity = clamp(1 - MAE/255, 0, 1)`（4 位小数）；它是轻量像素级代理，不是人物身份/语义识别，阈值需按项目画风与视频模型实测调整。
 - 新引擎若需首/尾帧：在 `queue.js` 中按其接口约定转换帧（本地绝对路径 / data URL / 上传后文件名），在 `media.js` 中实现并在返回结果中带 `frameInput`，旧调用保持不带该字段的兼容性。
 
 ### 5.2 SSE 事件
@@ -213,7 +218,7 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 
 ## 8. 验证与测试
 
-仓库已有两层后端自动化测试：媒体核心（`web-director/server/test/media.test.mjs`）与真实 API 集成（`web-director/server/test/api.integration.test.mjs`），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；尚无前端组件测试。本地验收按下述清单执行（`web-director/tools/` 为开发期本地诊断脚本与截图，已被 `.gitignore` 排除，不随仓库发布）：
+仓库已有四组后端自动化测试（共 17 项）：媒体核心（`web-director/server/test/media.test.mjs`）、关键帧单元（`web-director/server/test/keyframes.unit.test.mjs`）、真实 API 集成（`web-director/server/test/api.integration.test.mjs`）与 P2 连续性集成（`web-director/server/test/p2.integration.test.mjs`），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；尚无前端组件测试。本地验收按下述清单执行（`web-director/tools/` 为开发期本地诊断脚本与截图，已被 `.gitignore` 排除，不随仓库发布）：
 
 ```powershell
 # 1. 前端构建必须通过（当前实测 Vite 构建成功）
@@ -229,9 +234,12 @@ node --check server/src/queue.js
 npm test
 # 直接运行单文件：
 #   cd server && node --test test/media.test.mjs
+#   cd server && node --test test/keyframes.unit.test.mjs
 #   cd server && node --test test/api.integration.test.mjs
+#   cd server && node --test test/p2.integration.test.mjs
 # 媒体测试使用临时工作区与本地 mock HTTP 服务；API 集成测试另在随机空闲端口启动真实 Fastify 服务，
 # 用 test/fixtures/schema.sql 在临时目录建表，并用 DIRECTOR_CONFIG_PATH 隔离 config.json，不会修改真实工作区与真实配置；
+# P2 集成测试同样使用临时 SQLite + 真实 Fastify，并通过 mock 视频/ffmpeg 验证边界关键帧、自动重试、重新校验与人工确认；
 # ffmpeg（含 libx264/AAC）需在 PATH 中或由 DIRECTOR_FFMPEG_BIN 指定（API 集成测试的 ffmpeg 读取该变量）
 
 # 4. 冒烟测试（建议使用数据库副本/临时工作区，避免改动真实项目数据）
@@ -254,6 +262,7 @@ Invoke-WebRequest http://127.0.0.1:3105/ -UseBasicParsing # 确认返回 SPA 首
 - Agent：本地模板（无密钥）与 LLM 两种引擎；提案采用/拒绝；断网或错误 Key 时回退与告警。
 - 资产：出图（ComfyUI 在线/离线降级）、锁定后跳过、图片/设定历史恢复、角色音色绑定与音频生成。
 - 分镜：提示词历史、加镜/合并/删除、批量提示词与视频（含取消）；开启「接上一镜」后上一镜有视频/无视频/抽帧失败三种情况下的 `continuity.status`、回退手动首帧与任务详情 `frame_input`；ComfyUI 暴露/未暴露首尾帧参数两种情况的告警；成片首/尾帧预览与手动抽取。
+- P2 连续性：点「生成边界关键帧」后当前集边界状态从待生成变为就绪（再次点击跳过已就绪项）；改画面提示词后边界状态变为 stale 并可强制重生成；生成本镜视频时入镜/出镜关键帧注入与 `linkInfo.source='boundary_keyframe'`；调低/调高阈值制造未达标，观察 `continuity_check.status='fail'`、自动重试次数/不同种子、最终保留最高分候选；无边界关键帧时 `skipped`；「按当前成片校验一致性」与「接受本次成片」后的状态变化；分镜页一致性阈值/自动重试次数刷新后保持。
 - 成片：无 ffmpeg 的离线播放器、ffmpeg 可用时的 MP4 导出与导出记录；启用/关闭转场、默认转场时长、逐镜转场文本与成片时长变化；导出记录中的转场信息。
 - 重启：运行任务重启后应标记 `failed: 服务重启中断`，队列不永久卡死。
 
@@ -291,4 +300,4 @@ Invoke-WebRequest http://127.0.0.1:3105/ -UseBasicParsing # 确认返回 SPA 首
   - `chore: 更新依赖与忽略规则`
 - 一次提交只解决一个主题；前端改动附构建/页面验证结果，后端改动附冒烟接口结果与数据库副本验证说明。
 - 不提交 `web-director/config.json`、`node_modules/`、`web/dist/`、日志、工作区数据、`tools/` 与逆向分析产物。
-- 测试现状与演进：已使用 Node 内置 `node:test` 覆盖 `media.js` 的转场解析/合成与 ComfyUI/H3 首尾帧负载（本地 mock、临时目录），并新增 `server/test/api.integration.test.mjs` 集成测试（临时 SQLite + `test/fixtures/schema.sql` + 真实 Fastify 子进程，覆盖健康检查、项目、分镜保存、抽帧、成片导出接口与配置隔离）；GitHub Actions（`.github/workflows/ci.yml`）在 Ubuntu + Node 22 上安装 ffmpeg 后执行 `npm test` 与 `npm run build`。后续建议补充前端 Vitest + Vue Test Utils 组件测试，并为 `asset-manager`/`agent` 等模块继续扩充集成用例。
+- 测试现状与演进：已使用 Node 内置 `node:test` 覆盖 `media.js` 的转场解析/合成与 ComfyUI/H3 首尾帧负载（本地 mock、临时目录）、`keyframes.js` 单元逻辑（分集边界排序、提示词哈希、阈值/重试规范化、边界状态、相似度评估分支）以及两套真实 Fastify 集成测试（`api.integration.test.mjs`：健康检查、项目、分镜保存、抽帧、成片导出接口与配置隔离；`p2.integration.test.mjs`：边界关键帧、自动重试/最佳候选、重新校验、人工确认与批量参数透传）；GitHub Actions（`.github/workflows/ci.yml`）在 Ubuntu + Node 22 上安装 ffmpeg 后执行 `npm test` 与 `npm run build`。后续建议补充前端 Vitest + Vue Test Utils 组件测试，并为 `asset-manager`/`agent` 等模块继续扩充集成用例。

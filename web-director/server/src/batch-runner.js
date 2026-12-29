@@ -181,6 +181,8 @@ export function startBatch(input = {}) {
       engine: input.engine || '',
       episodeId: input.episode_id || '',
       shotIds: wantIds,
+      consistencyThreshold: input.consistency_threshold ?? input.consistencyThreshold ?? '',
+      maxRetries: input.max_retries ?? input.maxRetries ?? '',
     };
   }
   batches.set(id, b);
@@ -381,6 +383,8 @@ async function runTaskBatch(b) {
           seed: vg.seed || undefined,
           firstFrame: toFrame(s.start_image || extra.start_image || s.scene_asset_id || ''),
           endFrame: toFrame(s.end_image || extra.end_image || ''),
+          ...(b.consistencyThreshold !== '' && b.consistencyThreshold !== undefined ? { consistency_threshold: b.consistencyThreshold } : {}),
+          ...(b.maxRetries !== '' && b.maxRetries !== undefined ? { max_retries: b.maxRetries } : {}),
           batch_id: b.id, batch_item_index: i,
         };
         input = { kind: 'shot_video', project_id: b.projectId, episode_id: s.episode_id || '', shot_id: it.id, params };

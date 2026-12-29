@@ -15,8 +15,8 @@
 | AI Agent | 46 个创作技能（选题、大纲、剧本、角色/场景/道具/站位/音频提示词、分镜、H3/Muse 提示词等）、多会话、常用指令、结构化提案（JSON 预览、采用/拒绝后落库） |
 | 多模型引擎 | 本地模板引擎（离线可用）与 OpenAI 兼容 LLM 引擎自动切换、多服务商预设/自定义、连接测试与在线模型列表 |
 | 资产库 | 角色 / 场景 / 道具 / 站位 / 音频 / 视频 / 参考图；信息与提示词生成、参考图批量生成、音色合成、音频库、历史版本恢复、锁定定妆 |
-| 分镜与导演包 | 单集/多集分镜管理、镜头设定与提示词编辑、设定/提示词历史、加镜/合并/删除、批量生成提示词与视频、镜头衔接（自动取上一镜尾帧作为本镜首帧）、首/尾帧参考与成片抽帧预览、导演包导出/预览/下载 |
-| 成片 | 逐镜预览播放、时间轴定位、逐帧/变速/循环控制、勾选已有视频分镜导出 H.264 MP4、分镜转场（淡化/擦除/滑动等，可调时长或全部硬切）、离线 HTML 成片播放器降级、导出记录管理 |
+| 分镜与导演包 | 单集/多集分镜管理、镜头设定与提示词编辑、设定/提示词历史、加镜/合并/删除、批量生成提示词与视频、镜头衔接（两镜共用边界关键帧优先，自动回退上一镜尾帧）、边界关键帧预生成与首尾一致性校验（相似度阈值、自动重试、人工确认）、首/尾帧参考与成片抽帧预览、导演包导出/预览/下载 |
+| 成片 | 逐镜预览播放、时间轴定位、逐帧/变速/循环控制、勾选已有视频分镜导出 H.264 MP4、分镜转场（淡化/擦除/滑动等，可调默认时长、逐镜自定义转场秒或全部硬切）、离线 HTML 成片播放器降级、导出记录管理 |
 | 异步任务 | 任务队列持久化、SSE 实时进度、进度横幅、取消任务、批量进度与逐项产出、服务重启中断恢复 |
 | 全局设置 | 通用/工作空间/Agent 设置、图片/音频/音乐/视频服务、ComfyUI 工作流导入与图编辑、Tela 本机视频服务、H3 视频 API、音色列表同步、运行状态与媒体能力探测 |
 
@@ -70,10 +70,11 @@ Director/
    │  ├─ src/actions.js              # 提案落库、任务记录
    │  ├─ src/queue.js                # 串行任务队列与媒体任务执行
    │  ├─ src/batch-runner.js         # 批量任务（图片/音频/提示词/视频）
-   │  ├─ src/media.js                # ComfyUI / Tela / H3 / ffmpeg / 离线渲染
-   │  ├─ src/platform-settings.js    # 原平台全局配置桥
-   │  ├─ src/{config,system,script-text,audio-normalize,events}.js
-   │  └─ test/                       # node:test 自动化测试（媒体核心 + API 集成）与 schema fixture
+│  ├─ src/media.js                # ComfyUI / Tela / H3 / ffmpeg / 离线渲染
+│  ├─ src/keyframes.js            # 边界关键帧、画面相似度校验、自动重试与人工确认
+│  ├─ src/platform-settings.js    # 原平台全局配置桥
+│  ├─ src/{config,system,script-text,audio-normalize,events}.js
+│  └─ test/                       # node:test 自动化测试（媒体核心 + 关键帧单元 + API/P2 集成）与 schema fixture
    └─ web/                           # Vue 3 前端
       ├─ src/views/                  # Home / Topic / Outline / Script / Assets / Board / Pack / Cut …
       ├─ src/components/             # StageAgentDock、批量进度、服务配置、工作流编辑器等
@@ -142,10 +143,12 @@ cd web-director
 npm test                             # 等价于 npm --prefix server test，即 node --test test/*.test.mjs
 ```
 
-当前分为两层：
+当前分为四组 `node:test` 用例（共 17 项）：
 
 - **媒体核心**（`server/test/media.test.mjs`）：`transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与注入、H3 视频首/尾帧 data URL 提交与成片下载。
+- **关键帧单元**（`server/test/keyframes.unit.test.mjs`）：`listBoundaries` 的分集隔离与多集排序、边界提示词哈希稳定性、阈值/重试次数规范化、`boundaryStatus`（ready/stale/missing/failed）与 `evaluateShotContinuity` 的 pass/fail/skipped/error 分支（通过注入模拟比较器，不依赖真实 ffmpeg）。
 - **API 集成**（`server/test/api.integration.test.mjs`）：在随机空闲端口启动真实 Fastify 服务，用 `server/test/fixtures/schema.sql` 在临时目录创建 SQLite 结构，覆盖健康检查、项目创建与参数校验、分镜保存（setup/extra 合并与设定历史）、首/尾帧抽取接口与媒体访问、成片导出接口（启用转场与硬切两条路径，校验 MP4 时长、导出记录与文件下载）以及配置读写隔离。
+- **P2 连续性集成**（`server/test/p2.integration.test.mjs`）：真实 Fastify + 临时 SQLite schema + 本地 mock 视频/ffmpeg，覆盖边界关键帧接口与 `keyframe_generate` 任务产出、`shot_video` 首尾边界关键帧注入与低相似度自动重试（每次重试使用新种子）、保留最佳候选、`continuity/recheck` 与 `continuity/accept` 人工确认，以及批量视频任务透传阈值/重试参数。
 
 测试使用临时工作区、临时配置（`DIRECTOR_CONFIG_PATH`）与本地 mock HTTP 服务，不读写真实工作区、不调用外部模型；其中合成、抽帧与导出用例需要 PATH 中或测试环境变量 `DIRECTOR_FFMPEG_BIN` 指定的 ffmpeg（含 libx264/AAC）可用。仓库已配置 GitHub Actions（`.github/workflows/ci.yml`），在 push/PR 时于 Ubuntu + Node 22 上执行后端测试与前端构建。
 

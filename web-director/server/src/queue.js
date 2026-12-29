@@ -6,6 +6,7 @@ import { loadStudio, createTask } from './actions.js';
 import { saveAsset } from './asset-manager.js';
 import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities, extractVideoFrame, frameAsDataUrl } from './media.js';
 import { resolveActive, getPlatformSettings, listAudioChoices } from './platform-settings.js';
+import { ensureBoundaryKeyframe, resolveShotKeyframeTargets, evaluateShotContinuity, normalizeThreshold, normalizeRetries } from './keyframes.js';
 
 const pending = [];
 const cancelled = new Set();
@@ -77,6 +78,7 @@ export function enqueueTask(input = {}) {
     asset_audio: '生成资产音频/角色音色',
     shot_video: '生成镜头视频',
     episode_export: '合成成片导出',
+    keyframe_generate: '生成边界关键帧',
   };
   let projectId = input.project_id || '';
   if (!projectId && input.episode_id) {
@@ -138,7 +140,7 @@ async function drain() {
 }
 
 async function execute(task, params) {
-  const studio = loadStudio(task.project_id || undefined);
+  let studio = loadStudio(task.project_id || undefined);
   if (!studio || !studio.project) throw new Error('项目不存在');
   const check = () => { if (isCancelled(task.id)) throw new Error('任务已取消'); };
 
@@ -259,19 +261,64 @@ async function execute(task, params) {
         : '';
       const soundscapeLine = [setup.soundscape ? `声景：${setup.soundscape}` : '', shot.dialogue ? `对白：${shot.dialogue}` : ''].filter(Boolean).join('\n');
 
-      // —— 镜头衔接：开启“接上一镜”时，优先自动抽取上一镜成片的最后一帧，作为本镜首帧。 ——
+      // —— 镜头衔接（P2）：连续镜头边界优先共享预生成的“边界关键帧”；
+      // 生成失败时自动回退到 P0 的上一镜尾帧 / 手动首帧逻辑，不阻塞出片。 ——
       const wantsLink = Boolean(shot.setup?.linkPrev ?? extra.linkPrev ?? setup.linkPrev);
       const episodeShots = (studio.shots || []).filter(s => s.episode_id === shot.episode_id)
         .sort((a, b) => Number(a.number) - Number(b.number));
       const shotIndex = episodeShots.findIndex(s => s.id === shot.id);
       const prevShot = wantsLink && shotIndex > 0 ? episodeShots[shotIndex - 1] : null;
+      const nextShot = shotIndex >= 0 ? episodeShots[shotIndex + 1] || null : null;
+      const nextWantsLink = Boolean(nextShot && (nextShot.setup?.linkPrev ?? parseJson(nextShot.extra, {}).linkPrev));
+      const keyframeWarnings = [];
+      if ((wantsLink && prevShot) || (nextShot && nextWantsLink)) {
+        setTask(task.id, { detail: `正在准备镜头 ${shot.number} 的连续边界关键帧…` });
+      }
+      try {
+        if (wantsLink && prevShot) {
+          // 本镜是入镜方：提前生成/复用上一镜 → 本镜的共享边界关键帧。
+          const kf = await ensureBoundaryKeyframe(studio, prevShot.id, shot.id, { projectId, isCancelled: check });
+          if (!kf.ok) keyframeWarnings.push(`入镜边界关键帧：${kf.error || '不可用'}`);
+        }
+        check();
+        if (nextShot && nextWantsLink) {
+          // 本镜也是出镜方：为 本镜 → 下一镜 预生成边界关键帧，作为本镜尾帧目标。
+          const kf = await ensureBoundaryKeyframe(studio, shot.id, nextShot.id, { projectId, isCancelled: check });
+          if (!kf.ok) keyframeWarnings.push(`出镜边界关键帧：${kf.error || '不可用'}`);
+        }
+        check();
+      } catch (e) {
+        if (isCancelled(task.id) || String(e?.message || e) === '任务已取消') throw e;
+        keyframeWarnings.push(`边界关键帧准备异常：${String(e?.message || e).slice(0, 160)}`);
+      }
+      if (((wantsLink && prevShot) || (nextShot && nextWantsLink)) && !isCancelled(task.id)) {
+        studio = loadStudio(task.project_id) || studio;
+      }
+      const savedTargets = resolveShotKeyframeTargets(studio, shot.id, projectId);
+      const plannedFirstAbs = savedTargets.head ? absOf(savedTargets.head.keyframe) : '';
+      const plannedLastAbs = savedTargets.tail ? absOf(savedTargets.tail.keyframe) : '';
       const manualFirstRef = params.firstFrame || shot.start_image || '';
       const manualFirstAbs = absOf(manualFirstRef);
       let linkedFirstAbs = '';
       let linkInfo = { enabled: wantsLink, status: 'off' };
       if (wantsLink) {
         if (!prevShot) linkInfo = { enabled: true, status: 'fallback_manual', reason: 'no_previous_shot' };
+        else if (plannedFirstAbs) {
+          // P2：优先用预生成的共享边界关键帧作为本镜首帧，不依赖上一镜成片是否已生成。
+          linkedFirstAbs = plannedFirstAbs;
+          linkInfo = {
+            enabled: true, status: 'linked', source: 'boundary_keyframe',
+            prev_shot_id: prevShot.id, prev_shot_number: prevShot.number || '',
+            frame_path: savedTargets.head.keyframe, boundary_id: savedTargets.head.boundary_id,
+          };
+          const latestNext = get('SELECT extra FROM dm_shots WHERE id=?', [shot.id]);
+          const ne = parseJson(latestNext?.extra, {});
+          run('UPDATE dm_shots SET extra=? WHERE id=?', [JSON.stringify({
+            ...ne, head_frame: savedTargets.head.keyframe, head_frame_at: Date.now(), head_frame_source: 'boundary_keyframe',
+          }), shot.id]);
+        }
         else {
+          // P0 回退：自动抽取上一镜成片的最后一帧作为本镜首帧。
           const prevExtra = parseJson(prevShot.extra, {});
           const prevVideoRef = prevExtra.video_path || prevExtra.videoGen?.slotPaths?.video || prevShot.video_path || '';
           const prevVideoAbs = absOf(prevVideoRef);
@@ -301,14 +348,26 @@ async function execute(task, params) {
           if (linkedFirstAbs) check();
         }
       }
+      if (keyframeWarnings.length) linkInfo = { ...linkInfo, keyframe_warnings: keyframeWarnings };
       const firstFrameAbs = linkedFirstAbs || manualFirstAbs || '';
-      const lastFrameAbs = absOf(shot.end_image) || '';
+      const manualLastAbs = absOf(shot.end_image) || '';
+      // 尾帧优先级：手动 end_image > 预生成的出镜边界关键帧。
+      const lastFrameAbs = manualLastAbs || plannedLastAbs || '';
+      // 仅当实际注入的正是预生成关键帧时才做一致性校验；命中/尾目标记录在 continuity_check.targets 中，供人工复检复用。
+      const validationTargets = [];
+      if (wantsLink && plannedFirstAbs && linkedFirstAbs === plannedFirstAbs && savedTargets.head) validationTargets.push(savedTargets.head);
+      if (plannedLastAbs && lastFrameAbs === plannedLastAbs && savedTargets.tail) validationTargets.push(savedTargets.tail);
       const continuityLine = wantsLink && prevShot
         ? (linkedFirstAbs
-          ? `镜头衔接：本镜首帧承接上一镜（第 ${prevShot.number} 镜）的结束画面，必须保持人物身份、服装、场景、道具、光线与色调一致；动作从上一镜结尾自然延续，不重复上一镜已完成的动作，禁止突然换景。`
+          ? (linkInfo.source === 'boundary_keyframe'
+            ? `镜头衔接：本镜首帧使用导演预生成的边界关键帧（承接第 ${prevShot.number} 镜并开启本镜），必须严格保持人物身份、服装、场景、道具、光线与色调一致；动作从上一镜结尾自然延续，不重复上一镜已完成的动作，禁止突然换景。`
+            : `镜头衔接：本镜首帧承接上一镜（第 ${prevShot.number} 镜）的结束画面，必须保持人物身份、服装、场景、道具、光线与色调一致；动作从上一镜结尾自然延续，不重复上一镜已完成的动作，禁止突然换景。`)
           : `镜头衔接：本镜需与上一镜（第 ${prevShot.number} 镜）连续，保持人物、服装、场景、光线与动作方向一致。`)
         : '';
-      const generationPrompt = [continuityLine, prompt].filter(Boolean).join('\n');
+      const outgoingLine = plannedLastAbs && lastFrameAbs === plannedLastAbs && nextShot
+        ? `镜头收束：本镜尾帧必须落在导演给定的出镜边界关键帧上，为下一镜（第 ${nextShot.number} 镜）留下完全可衔接的画面状态，保持人物、服装、站位、场景、光线与色调一致，禁止在结尾突然换景。`
+        : '';
+      const generationPrompt = [continuityLine, outgoingLine, prompt].filter(Boolean).join('\n');
       const fullPrompt = [refManifest, generationPrompt, soundscapeLine].filter(Boolean).join('\n');
       let active = resolveActive('video');
       // 尊重镜头自身的视频服务选择（原版 dm_shot_setup.videoGen.choiceId）
@@ -357,67 +416,112 @@ async function execute(task, params) {
           msg => setTask(task.id, { detail: msg }));
         check();
       }
-      let result, call;
-      if (useTela) {
-        const provider = active?.provider || {};
-        setTask(task.id, { detail: `Tela 引擎渲染镜头 ${shot.number}（本地模型首次加载需数分钟）…` });
-        result = await telaGenerateVideo(fullPrompt, {
-          provider, duration, shotId: shot.id,
-          size: params.size, frames: params.frames, projectId: studio.project.id, isCancelled: check,
-          // 有对白 TTS 时保留 --audio generate 的环境声，渲染后再混入精确对白
-          refImages, audioFile: dialogueAudio ? undefined : (audioFile || undefined),
-          firstFrame: firstFrameAbs || undefined, lastFrame: lastFrameAbs || undefined,
-          onProgress: msg => setTask(task.id, { detail: msg }),
-        });
-        call = {
-          job_id: '', provider_id: provider.id || 'tela', provider_kind: 'tela',
-          provider_name: 'Tela 引擎', model: result.checkpoint, remote_id: '',
-          resolution: result.size, ratio: '16:9',
-        };
-      } else if (useComfy) {
-        const provider = active?.provider || {};
-        setTask(task.id, { detail: `ComfyUI 视频工作流「${active?.workflow?.name || provider.name || '默认'}」渲染镜头 ${shot.number}…` });
-        result = await comfyGenerateVideo(fullPrompt, {
-          provider, active, workflowValues: params.workflowValues,
-          firstFrame: firstFrameAbs || undefined, lastFrame: lastFrameAbs || undefined,
-          duration, shotId: shot.id, seed: params.seed,
-          projectId: studio.project.id, isCancelled: check,
-          onProgress: msg => setTask(task.id, { detail: msg }),
-        });
-        call = {
-          job_id: result.prompt_id, provider_id: provider.id || 'comfyui', provider_kind: 'comfyui',
-          provider_name: provider.name || active?.workflow?.name || 'ComfyUI', model: active?.workflow?.name || '', remote_id: result.prompt_id,
-          resolution: '工作流', ratio: '16:9',
-        };
-      } else {
-        const cap = await probeMediaCapabilities();
-        if (!cap.h3.configured) throw new Error(`H3 视频 Provider 未配置（当前平台默认视频服务：${active?.provider?.name || '未设置'}，类型 ${active?.provider?.kind || '-'}；如需 WebGUI 直出视频，可在设置→视频服务切换到本机 Tela，或填写 H3 Base URL 与 API Key）`);
-        const remoteFirst = firstFrameAbs ? frameAsDataUrl(firstFrameAbs) : '';
-        const remoteLast = lastFrameAbs ? frameAsDataUrl(lastFrameAbs) : '';
-        result = await h3GenerateVideo(generationPrompt, {
-          duration, firstFrame: remoteFirst || undefined, lastFrame: remoteLast || undefined,
-          projectId: studio.project.id, isCancelled: check,
-        });
-        call = {
-          job_id: result.task_id, provider_id: 'h3', provider_kind: 'h3',
-          provider_name: 'MiniMax H3', model: '', remote_id: result.task_id,
-          resolution: '1080P', ratio: '16:9',
-        };
-      }
-      check(); // 渲染过程中若被取消，不要再把成片写入分镜与调用记录
-      const videoAbs = absOf(result.path);
-      if (dialogueAudio) {
-        if (videoAbs) {
-          setTask(task.id, { detail: `正在混入镜头对白（${spokenText.slice(0, 24)}…）` });
-          await mixAudioIntoVideo(videoAbs, dialogueAudio, { duration });
+      // —— P2 生成与一致性校验闭环：未达标自动重试，保留得分最高的一次；仍失败则保留成片等待人工处理。 ——
+      const threshold = normalizeThreshold(params.consistency_threshold);
+      const maxAttempts = 1 + normalizeRetries(params.max_retries);
+      const baseSeed = Number(params.seed) || 0;
+      const runToken = `${Date.now().toString(36)}${Math.floor(Math.random() * 46656).toString(36)}`;
+      const attemptLog = [];
+      let best = null;
+      let attemptCount = 0;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        attemptCount = attempt;
+        const attemptSeed = baseSeed ? baseSeed + attempt - 1 : undefined;
+        try {
+          let result, call;
+          if (useTela) {
+            const provider = active?.provider || {};
+            setTask(task.id, { detail: `Tela 引擎渲染镜头 ${shot.number}（本地模型首次加载需数分钟）…${attempt > 1 ? ` [一致性重试 ${attempt}/${maxAttempts}]` : ''}` });
+            result = await telaGenerateVideo(fullPrompt, {
+              provider, duration, shotId: shot.id,
+              size: params.size, frames: params.frames, projectId: studio.project.id, isCancelled: check,
+              // 有对白 TTS 时保留 --audio generate 的环境声，渲染后再混入精确对白
+              refImages, audioFile: dialogueAudio ? undefined : (audioFile || undefined),
+              firstFrame: firstFrameAbs || undefined, lastFrame: lastFrameAbs || undefined,
+              onProgress: msg => setTask(task.id, { detail: msg }),
+            });
+            call = {
+              job_id: '', provider_id: provider.id || 'tela', provider_kind: 'tela',
+              provider_name: 'Tela 引擎', model: result.checkpoint, remote_id: '',
+              resolution: result.size, ratio: '16:9',
+            };
+          } else if (useComfy) {
+            const provider = active?.provider || {};
+            setTask(task.id, { detail: `ComfyUI 视频工作流「${active?.workflow?.name || provider.name || '默认'}」渲染镜头 ${shot.number}…${attempt > 1 ? ` [一致性重试 ${attempt}/${maxAttempts}]` : ''}` });
+            result = await comfyGenerateVideo(fullPrompt, {
+              provider, active, workflowValues: params.workflowValues,
+              firstFrame: firstFrameAbs || undefined, lastFrame: lastFrameAbs || undefined,
+              duration, shotId: shot.id, seed: attemptSeed,
+              projectId: studio.project.id, isCancelled: check,
+              onProgress: msg => setTask(task.id, { detail: msg }),
+            });
+            call = {
+              job_id: result.prompt_id, provider_id: provider.id || 'comfyui', provider_kind: 'comfyui',
+              provider_name: provider.name || active?.workflow?.name || 'ComfyUI', model: active?.workflow?.name || '', remote_id: result.prompt_id,
+              resolution: '工作流', ratio: '16:9',
+            };
+          } else {
+            const cap = await probeMediaCapabilities();
+            if (!cap.h3.configured) throw new Error(`H3 视频 Provider 未配置（当前平台默认视频服务：${active?.provider?.name || '未设置'}，类型 ${active?.provider?.kind || '-'}；如需 WebGUI 直出视频，可在设置→视频服务切换到本机 Tela，或填写 H3 Base URL 与 API Key）`);
+            const remoteFirst = firstFrameAbs ? frameAsDataUrl(firstFrameAbs) : '';
+            const remoteLast = lastFrameAbs ? frameAsDataUrl(lastFrameAbs) : '';
+            result = await h3GenerateVideo(generationPrompt, {
+              duration, firstFrame: remoteFirst || undefined, lastFrame: remoteLast || undefined,
+              projectId: studio.project.id, isCancelled: check,
+            });
+            call = {
+              job_id: result.task_id, provider_id: 'h3', provider_kind: 'h3',
+              provider_name: 'MiniMax H3', model: '', remote_id: result.task_id,
+              resolution: '1080P', ratio: '16:9',
+            };
+          }
+          check(); // 渲染过程中若被取消，不要再把成片写入分镜与调用记录
+          const videoAbs = absOf(result.path);
+          if (dialogueAudio && videoAbs) {
+            setTask(task.id, { detail: `正在混入镜头对白（${spokenText.slice(0, 24)}…）` });
+            await mixAudioIntoVideo(videoAbs, dialogueAudio, { duration });
+          }
+          // 抽帧文件按“本次运行 + 尝试次数”隔离，避免新一次尝试覆盖旧成片正在引用的预览帧。
+          let headTmp = '', tailTmp = '';
+          if (videoAbs) {
+            const frameShotId = `${shot.id}__${runToken}_a${attempt}`;
+            try { tailTmp = await extractVideoFrame(videoAbs, { which: 'last', projectId, shotId: frameShotId }); } catch {}
+            try { headTmp = await extractVideoFrame(videoAbs, { which: 'first', projectId, shotId: frameShotId }); } catch {}
+          }
+          let validation = { status: 'skipped', passed: true, score: null, threshold, targets: [], reason: 'no_boundary_keyframe' };
+          if (validationTargets.length) {
+            validation = await evaluateShotContinuity({
+              projectId, headFrame: headTmp, tailFrame: tailTmp, targets: validationTargets, threshold,
+            });
+          }
+          attemptLog.push({ attempt, video_path: result.path, status: validation.status, score: validation.score });
+          const candidate = { attempt, result, call, headTmp, tailTmp, validation };
+          if (!best || Number(validation.score ?? -1) > Number(best.validation.score ?? -1)) best = candidate;
+          if (validation.status !== 'fail') break;
+          if (attempt < maxAttempts) {
+            setTask(task.id, { detail: `第 ${attempt} 次生成边界一致性未达标（相似度 ${validation.score ?? '-'} < ${threshold}），自动重试（${attempt}/${maxAttempts - 1}）…` });
+          }
+        } catch (e) {
+          if (isCancelled(task.id) || String(e?.message || e) === '任务已取消') throw e;
+          attemptLog.push({ attempt, video_path: '', status: 'generation_error', error: String(e?.message || e).slice(0, 200) });
+          if (best) break; // 重试请求失败时保留已经生成的最佳候选
+          throw e;
         }
       }
-      // 抽取本镜尾帧（供下一镜衔接与界面预览）及首帧（供核验首尾帧注入是否生效）。
-      let tailFrame = '', headFrame = '';
-      if (videoAbs) {
-        try { tailFrame = await extractVideoFrame(videoAbs, { which: 'last', projectId, shotId: shot.id }); } catch {}
-        try { headFrame = await extractVideoFrame(videoAbs, { which: 'first', projectId, shotId: shot.id }); } catch {}
+      if (!best) throw new Error('镜头视频生成未产生可用结果');
+      const chosen = best;
+      const result = chosen.result;
+      const call = chosen.call;
+      const tailFrame = chosen.tailTmp;
+      const headFrame = chosen.headTmp;
+      let finalCheck = { ...chosen.validation };
+      if (validationTargets.length) {
+        finalCheck = {
+          ...chosen.validation, attempts: attemptCount, max_attempts: maxAttempts,
+          auto_retried: attemptCount > 1, attempt_log: attemptLog, updated_at: Date.now(),
+        };
       }
+      const videoAbs = chosen.videoAbs ?? absOf(result.path);
       const callId = uid('vc');
       insertRow('dm_video_calls', {
         id: callId, project_id: studio.project.id, episode_id: shot.episode_id, shot_id: shot.id,
@@ -440,20 +544,47 @@ async function execute(task, params) {
         first_frame_path: firstFrameAbs ? relUnderMedia(firstFrameAbs, projectId) : '',
         last_frame_path: lastFrameAbs ? relUnderMedia(lastFrameAbs, projectId) : '',
         ...(result.frameInput ? { frame_input: result.frameInput } : {}),
+        ...(finalCheck.status !== 'skipped' ? {
+          boundary_check: { status: finalCheck.status, score: finalCheck.score, threshold: finalCheck.threshold, attempts: finalCheck.attempts },
+        } : {}),
       };
+      if (finalCheck.status === 'skipped') delete nextExtra.continuity_check;
+      else nextExtra.continuity_check = finalCheck;
       run(`UPDATE dm_shots SET extra=? WHERE id=?`, [JSON.stringify(nextExtra), shot.id]);
       const meta = call.provider_kind === 'tela' ? `（${result.size} · ${result.frames}帧 · ${result.seconds}s）` : '';
       const linkNote = linkInfo.status === 'linked'
-        ? `，首帧接第 ${prevShot?.number} 镜尾帧`
+        ? (linkInfo.source === 'boundary_keyframe'
+          ? `，首帧接边界关键帧（镜 ${prevShot?.number}→本镜）`
+          : `，首帧接第 ${prevShot?.number} 镜尾帧`)
         : (wantsLink ? `（衔接首帧回退手动首帧：${linkInfo.reason || 'unavailable'}）` : '');
       const frameWarn = result.frameInput
         && ((result.frameInput.firstRequested && !result.frameInput.firstApplied)
           || (result.frameInput.lastRequested && !result.frameInput.lastApplied))
         ? '；当前 ComfyUI 工作流未暴露首/尾帧参数或注入不完整，已按工作流默认生成' : '';
       const tailNote = tailFrame ? '，已抽取尾帧' : (videoAbs ? '，尾帧抽取失败' : '');
+      const checkNotes = [];
+      if (finalCheck.status === 'pass') checkNotes.push(`边界一致性校验通过（相似度 ${finalCheck.score} ≥ ${threshold}）`);
+      if (finalCheck.status === 'fail') checkNotes.push(`边界一致性校验未达标（相似度 ${finalCheck.score ?? '-'} < ${threshold}，已尝试 ${attemptCount} 次），成片已保留待人工处理`);
+      if (finalCheck.status === 'error') checkNotes.push(`边界一致性校验异常（${finalCheck.reason || 'compare_failed'}）`);
+      if (keyframeWarnings.length) checkNotes.push(...keyframeWarnings);
+      const continuityNote = checkNotes.length ? `；${checkNotes.join('；')}` : '';
       return {
-        detail: `镜头 ${shot.number} 视频生成完成${meta}${linkNote}${tailNote}${frameWarn}：${result.path}`,
-        output: { ...result, continuity: linkInfo, tail_frame: tailFrame, head_frame: headFrame },
+        detail: `镜头 ${shot.number} 视频生成完成${meta}${linkNote}${tailNote}${frameWarn}${continuityNote}：${result.path}`,
+        output: { ...result, continuity: linkInfo, tail_frame: tailFrame, head_frame: headFrame, continuity_check: finalCheck.status === 'skipped' ? null : finalCheck },
+      };
+    }
+    case 'keyframe_generate': {
+      const prevId = String(params.prev_shot_id || '');
+      const nextId = String(params.next_shot_id || task.shot_id || '');
+      if (!prevId || !nextId) throw new Error('缺少边界关键帧的 prev_shot_id / next_shot_id');
+      setTask(task.id, { detail: '正在预生成连续镜头边界关键帧…' });
+      const out = await ensureBoundaryKeyframe(studio, prevId, nextId, {
+        projectId: studio.project.id, force: Boolean(params.force), isCancelled: check,
+      });
+      if (!out.ok) throw new Error(`边界关键帧生成失败：${out.error || 'unknown'}`);
+      return {
+        detail: `已${out.reused ? '复用' : '生成'}镜 ${out.prev_number} → 镜 ${out.next_number} 的边界关键帧：${out.path}`,
+        output: out,
       };
     }
     case 'episode_export': {

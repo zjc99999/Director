@@ -58,6 +58,8 @@ export function loadStudio(projectId) {
   const sph = shotIds.length ? shotIds.map(() => '?').join(',') : "''";
   const shotPrompts = all(`SELECT * FROM dm_shot_prompt WHERE shot_id IN (${sph})`, shotIds);
   const promptMap = Object.fromEntries(shotPrompts.map(p => [p.shot_id, p]));
+  const shotSetups = all(`SELECT shot_id, data FROM dm_shot_setup WHERE shot_id IN (${sph})`, shotIds);
+  const setupMap = Object.fromEntries(shotSetups.map(r => [r.shot_id, parseJson(r.data, {})]));
   const topic = get('SELECT * FROM dm_project_topic WHERE project_id=?', [projectId]);
   const outline = get('SELECT * FROM dm_project_outline WHERE project_id=?', [projectId]);
   const outlineEpisodes = all('SELECT * FROM dm_project_outline_episodes WHERE project_id=? ORDER BY episode_number', [projectId]);
@@ -76,13 +78,20 @@ export function loadStudio(projectId) {
     outlineEpisodes: outlineEpisodes.map(e => ({ ...e, data: parseJson(e.data) })),
     meta: meta ? { ...meta, data: parseJson(meta.data) } : null,
     episodes, scenes,
-    shots: shots.map(s => ({
-      ...s,
-      character_ids: parseJson(s.character_ids, []),
-      prop_ids: parseJson(s.prop_ids, []),
-      extra: parseJson(s.extra),
-      prompt_detail: promptMap[s.id] || null,
-    })),
+    shots: shots.map(s => {
+      const extra = parseJson(s.extra);
+      // dm_shot_setup 是本原版独立表；loadStudio 原先未回填，导致视频队列/边界关键帧读取 shot.setup.linkPrev 等字段始终为空。
+      // 合并 extra.setup 兜底，并让数据库中的独立 setup 表优先。
+      const setup = { ...(extra.setup && typeof extra.setup === 'object' ? extra.setup : {}), ...(setupMap[s.id] || {}) };
+      return {
+        ...s,
+        character_ids: parseJson(s.character_ids, []),
+        prop_ids: parseJson(s.prop_ids, []),
+        extra,
+        setup,
+        prompt_detail: promptMap[s.id] || null,
+      };
+    }),
     assets: assets.map(a => {
       const extra = parseJson(a.extra);
       const attrs = attrMap[a.id] || {};

@@ -79,6 +79,37 @@ export function frameAsDataUrl(abs) {
   return `data:${mime};base64,${fs.readFileSync(abs).toString('base64')}`;
 }
 
+/**
+ * 轻量本地画面相似度（0..1）：用 ffmpeg 把两张图缩到同一小尺寸 RGB 后逐像素比较。
+ * 无需额外依赖或模型，用于边界关键帧一致性校验；值越高越相似，1 表示像素完全一致。
+ */
+export async function compareImageSimilarity(fileA, fileB, opts = {}) {
+  if (!fileA || !fs.existsSync(fileA)) throw new Error(`图片不存在：${fileA || '(空)'}`);
+  if (!fileB || !fs.existsSync(fileB)) throw new Error(`图片不存在：${fileB || '(空)'}`);
+  const width = Math.max(8, Math.min(128, Math.round(Number(opts.width) || 32)));
+  const height = Math.max(8, Math.min(128, Math.round(Number(opts.height) || 18)));
+  const ffmpeg = getConfig().ffmpeg?.path || 'ffmpeg';
+  const decode = (file) => execFileAsync(ffmpeg, [
+    '-v', 'error', '-i', file, '-frames:v', '1',
+    '-vf', `scale=${width}:${height}:flags=area,format=rgb24`,
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+  ], { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, timeout: 30000 });
+  const [aRes, bRes] = await Promise.all([decode(fileA), decode(fileB)]);
+  const a = aRes.stdout;
+  const b = bRes.stdout;
+  const expected = width * height * 3;
+  if (!a || !b || a.length < expected || b.length < expected) {
+    throw new Error('ffmpeg 未能解码出足够的图像像素用于相似度计算');
+  }
+  let sum = 0;
+  for (let i = 0; i < expected; i++) sum += Math.abs(a[i] - b[i]);
+  const mae = sum / expected;
+  return {
+    similarity: Number(Math.max(0, Math.min(1, 1 - mae / 255)).toFixed(4)),
+    mae: Number(mae.toFixed(2)), width, height,
+  };
+}
+
 function comfyFirstFrameParam(p) {
   const label = [p?.label, p?.name, p?.id, p?.inputKey].filter(Boolean).join(' ');
   return /首帧|起始帧|first[_\s-]?(frame|image)|start[_\s-]?(frame|image)|init[_\s-]?image/i.test(label);

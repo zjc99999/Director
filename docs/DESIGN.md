@@ -212,7 +212,8 @@ sequenceDiagram
 | `storyboard` | 按镜头生成 1280×720 SVG 分镜帧与 `player.html` 离线时间轴播放器 |
 | `asset_image` | 读取已锁定状态（锁定且未 `force` 时拒绝）与提示词，调用 ComfyUI 图片工作流出图并写入 `dm_assets.image_path` 与历史；ComfyUI 不可用或失败时降级为离线 SVG 资产卡并记录告警 |
 | `asset_audio` | 取文本与音色指令调用 ComfyUI 音频工作流；角色资产保存 `voicePath/voicePrompt/voiceNotes` 并同步/创建链接的 `audio` 资产；音频资产写入 `image_path` |
-| `shot_video` | 汇总 H3/视频提示词、绑定场景/角色/道具参考图与首尾帧、声景与对白；开启「接上一镜」时先抽取上一镜成片尾帧作为本镜首帧并记录 `continuity`；按选择解析视频引擎（Tela 本地路径、ComfyUI 上传后按暴露参数注入、H3 转 data URL）；若角色有音色说明则先合成对白 TTS（带内容哈希缓存）并混音；生成后自动抽取成片首/尾帧写入镜头 `extra` 并记录镜头视频路径 |
+| `shot_video` | 汇总 H3/视频提示词、绑定场景/角色/道具参考图与首尾帧、声景与对白；开启「接上一镜」时先按需保障两镜边界关键帧作为本镜首/尾帧（入镜首帧优先边界关键帧，不可用时回退上一镜成片尾帧或手动首帧，出镜尾帧优先边界关键帧再回退手动 `end_image`）；若镜头存在已就绪的边界关键帧，对成片首尾抽帧做相似度校验，低于阈值自动重试（新种子）并保留最佳候选，结果写入 `extra.continuity_check`；按选择解析视频引擎（Tela 本地路径、ComfyUI 上传后按暴露参数注入、H3 转 data URL）；若角色有音色说明则先合成对白 TTS（带内容哈希缓存）并混音；生成后自动抽取成片首/尾帧写入镜头 `extra` 并记录镜头视频路径 |
+| `keyframe_generate` | 为指定相邻镜头（`prev_shot_id` + `next_shot_id`/`shot_id`）按需生成或复用共用边界关键帧，成功后写回两镜 `extra.keyframe_tail/keyframe_head`，并清除旧的 `continuity_check` |
 | `episode_export` | 勾选已有视频的镜头按顺序合成 H.264 MP4；可按镜头「转场」字段与导出参数使用 `xfade`/`acrossfade` 做转场，关闭时全部硬切；ffmpeg 不可用时降级为离线 HTML 成片播放器，结果记录为导出影片、转场列表与时长 |
 
 ### 7.2 批量任务（`batch-runner.js`）
@@ -242,12 +243,16 @@ flowchart LR
 - **H3 直连**：使用 `config.h3.baseUrl/apiKey/model` 调用视频生成接口并下载结果；首/尾帧先由 `frameAsDataUrl` 转为 data URL 写入 `first_frame_image` / `last_frame_image`（远程接口不接受本地绝对路径）；未配置时给出明确报错。
 - **媒体能力探测**：`GET /api/media/capabilities` 检查 ComfyUI、H3 配置与 ffmpeg 可用性，供前端按钮态与任务前置判断。
 
-### 7.4 镜头衔接、首尾帧与转场导出
+### 7.4 镜头衔接、边界关键帧、一致性与转场导出
 
-- **接上一镜**：分镜设定里的 `setup.linkPrev`（兼容 `extra.linkPrev`）开启后，`shot_video` 在同一集内按镜号定位上一镜；仅当上一镜已有成片且 `extractVideoFrame(prevVideoAbs,{which:'last'})` 成功时，把抽出的尾帧作为本镜首帧（优先级高于手动 `start_image`），并把结果记录到上一镜 `extra.tail_frame/tail_frame_video/tail_frame_at` 与本镜 `extra.continuity`。失败原因（`no_previous_shot` / `previous_video_missing` / `extract_failed`）写入 `continuity.reason`，任务不因此中断，而是回退手动首帧或场景参考图；`extra.frame_input` 记录首/尾帧是否实际注入，供分镜卡片提示。
-- **帧输入与抽帧**：Tela 直接接收本地绝对路径；ComfyUI 上传后按暴露参数注入；H3 转 data URL 提交。生成完成后自动抽取成片首/尾帧写入 `extra.head_frame` / `extra.tail_frame` 供分镜卡片预览；`POST /api/shots/:id/extract-frame` 支持手动重新抽取并更新这两个字段。手动首/尾帧参考文本分别保存在 `start_image` / `end_image`。
-- **转场解析**：`parseTransition` 把镜头 `transition` 文本映射为 `cut` / `fade` / `fadeblack` / `fadewhite` / `wipe*` / `slide*` / `circleopen` / `circleclose` / `pixelize` / `radial`；空值或明确硬切为 `cut`，未知非空文本回退 `fade` 并标记 `fallback`。`transitionPlan` 第一镜固定硬切，后续每镜转场时长取 `setup.transitionSec`（如有）或导出请求的 `transition_duration`（默认 0.4s），并限制在前后镜时长一半与 1.5s 以内；`use_transitions=false` 时全部硬切。
-- **合成**：`ffmpegAssemble` 对带转场的相邻片段使用 `xfade`（视频）与 `acrossfade`（音频），硬切处直接拼接；每段转场使成片总时长减少对应时长，任务结果保存 `transitions` 与 `duration_sec`。前端 `Cut.vue` 在导出弹窗展示每镜转场、默认转场时长（0.1–1.5s）与预估成片时长；缺少 ffmpeg 时仍回退为离线 HTML 播放器。
+- **接上一镜与边界定义**：分镜设定里的 `setup.linkPrev`（兼容 `extra.linkPrev`）开启后，该镜与同一集内按镜号排序的前一镜构成连续镜头边界；边界 ID 为 `kb_<prevShotId>__<nextShotId>`（`listBoundaries`）。`buildBoundaryKeyframePrompt` 汇总项目风格、角色/场景/道具身份锁定与两镜画面描述，生成一张「同时作为上镜结束画面与下镜开头画面」的共用衔接画面，并计算 `prompt_hash` 用于失效判断；关键帧文件保存于项目媒体目录 `generated/keyframes/boundary-<prev>-<next>-<hash>.<ext>`。
+- **边界关键帧状态与生成**：`ensureBoundaryKeyframe` 读取/写入两镜的 `extra.keyframe_tail`（上一镜的出镜边界）与 `extra.keyframe_head`（下一镜的入镜边界），二者共享同一对象（`boundary_id/status/path/prompt_hash/prompt/backend/...`）；任一镜重生成成功会清除两镜旧的 `continuity_check`。`boundaryStatus` 区分 `ready`、`missing`、`stale`（`prompt_hash` 不匹配）、`generation_failed`、`file_missing`、`not_ready`。分镜页可先「生成边界关键帧」预生成当前集（`POST /api/projects/:id/keyframes/generate` 返回 `queued/skipped/task_ids`，已就绪边界跳过；`force` 可强制重生成）；生成 `shot_video` 前也会按需为该镜的入镜/出镜边界自动补齐关键帧，补帧失败仅记入任务详情 `keyframe_warnings`，不阻断视频生成。
+- **首/尾帧优先级（P2）**：入镜首帧优先使用入镜边界关键帧（`linkInfo.source='boundary_keyframe'`）；若该边界不可用，则回退到旧逻辑——开启衔接且上一镜已有成片时抽取其尾帧作为首帧（记录 `extra.tail_frame/tail_frame_video/tail_frame_at` 与本镜 `extra.continuity`），仍不可用（`no_previous_shot` / `previous_video_missing` / `extract_failed`）时回退手动 `start_image` 或场景参考图。出镜尾帧优先使用出镜边界关键帧，其次手动 `end_image`。`extra.frame_input` 记录首/尾帧是否实际注入（不同引擎能力不同）；任务失败不会因衔接不可用而中断。
+- **一致性校验**：仅当本镜存在已就绪的入镜/出镜边界关键帧时启用（否则 `skipped`，不算失败）。对成片自动抽取首/尾帧（`extractVideoFrame`），分别与对应边界关键帧做比较：`compareImageSimilarity` 用 ffmpeg 把两图缩放到 32×18（可配）RGB24 后逐字节计算平均绝对误差，`similarity = 1 - MAE/255` 保留 4 位小数；总分取各校验目标相似度的最小值。阈值默认 `0.72`（前端调节范围 0.10–0.99，后端规范化到 0–1；分镜页按项目记忆），自动重试次数默认 `2`（可选 0–4），最多总尝试 5 次。
+- **重试与人工确认**：仅当校验 `status='fail'`（相似度未达阈值）时自动重试，每次使用新种子（`baseSeed + attempt - 1`；未指定时由引擎随机）；`status='error'`（关键帧/抽帧缺失或比较异常）不自动重试。每个候选视频与分数记录在 `continuity_check.attempt_log`，最终成片保留分数最高的候选（`best`），`extra.continuity_check` 记录 `status`（`pass`/`fail`/`error`/`skipped`/`accepted`）、`score`、`threshold`、`targets[{role,boundary_id,keyframe,extracted,similarity,passed,error?}]`、`attempts`、`max_attempts`、`auto_retried`、`reason`、`attempt_log`。未达标不会删除成片或阻断任务，镜头卡片展示「边界一致性未达标」等标签；`POST /api/shots/:id/continuity/recheck` 按当前成片重新抽帧校验，`POST /api/shots/:id/continuity/accept` 用于人工接受当前成片（写入 `status='accepted', passed=false, manual_decision='accepted'`，不修改视频文件）。
+- **帧输入与抽帧**：Tela 直接接收本地绝对路径；ComfyUI 先上传图片再按工作流已暴露的首/尾帧参数注入，未暴露时按工作流默认生成并在任务结果提示；H3 将首/尾帧转为 data URL 提交。生成完成后自动抽取成片首/尾帧写入 `extra.head_frame` / `extra.tail_frame` 供分镜卡片预览；`POST /api/shots/:id/extract-frame` 支持手动重新抽取并更新这两个字段。手动首/尾帧参考文本分别保存在 `start_image` / `end_image`。
+- **转场解析**：`parseTransition` 把镜头 `transition` 文本映射为 `cut` / `fade` / `fadeblack` / `fadewhite` / `wipe*` / `slide*` / `circleopen` / `circleclose` / `pixelize` / `radial`；空值或明确硬切为 `cut`，未知非空文本回退 `fade` 并标记 `fallback`。`transitionPlan` 第一镜固定硬切，后续每镜转场时长取 `setup.transitionSec`（分镜卡片可设置，0.1–1.5s）或导出请求的 `transition_duration`（默认 0.4s），并限制在前后镜时长一半与 1.5s 以内；`use_transitions=false` 时全部硬切。
+- **合成**：`ffmpegAssemble` 对带转场的相邻片段使用 `xfade`（视频）与 `acrossfade`（音频），硬切处直接拼接；每段转场使成片总时长减少对应时长，任务结果保存 `transitions` 与 `duration_sec`。前端 `Cut.vue` 在导出弹窗展示每镜转场（单镜自定义转场秒会标注覆盖默认时长）、默认转场时长（0.1–1.5s）与预估成片时长；缺少 ffmpeg 时仍回退为离线 HTML 播放器。
 
 ### 7.5 资产一致性与版本
 
@@ -293,12 +298,14 @@ flowchart LR
 | 全局配置桥接 `prompt_master.db` | 复用桌面端已配置的供应商/工作流，Web 与原版设置一致 | 直接写第三方设置库需备份，schema 变化时有耦合 |
 | 离线 SVG/HTML 降级 | 无外部服务也能演示完整创作流程 | 降级产物不是真实 AI 生成内容，会在任务详情标注原因 |
 | Vite + Fastify 分离开发、生产静态托管 | 开发体验好，生产单端口部署简单 | 修改前端需重新 build |
+| 连续镜头优先使用共用边界关键帧，其次回退上一镜成片尾帧 | 不需要先生成上一镜即可保证衔接画面，且同一边界关键帧同时用于首尾帧注入与一致性校验；旧项目仍可沿用尾帧抽帧逻辑 | 需先有图片生成服务，且关键帧会占用一次图片生成额度；关键帧与成片仍有引擎级差异 |
+| 相似度校验不达标只重试并保留最佳候选，不自动删除成片 | 像素级相似度不能完全代表语义连续性，人工确认可避免误删可用成片；重试次数有上限防止无限消耗 | 阈值默认 0.72 且基于降采样像素 MAE，对风格变化/转场较敏感，需要按工作流实测调整；异常候选不会自动重试 |
 
 ## 11. 后续演进方向
 
 - 补齐原版剩余 `/api/actions/:name` 动作、Swap/Prompt Master 等高级模块。
 - 提供可选的 schema 初始化/迁移与演示数据集，降低首次部署门槛。
 - 任务/批量状态外置（SQLite 持久化批量状态、可选并发控制），提升重启恢复与多用户能力。
-- 已具备后端媒体/转场/首尾帧注入测试（`server/test/media.test.mjs`）、API 集成测试（`server/test/api.integration.test.mjs`，临时 SQLite + schema fixture + 真实 Fastify 服务）与 GitHub Actions CI（测试 + 前端构建）；后续补充前端组件测试并扩大后端集成测试覆盖范围。
+- 已具备后端媒体/转场/首尾帧注入测试（`server/test/media.test.mjs`）、关键帧单元测试（`server/test/keyframes.unit.test.mjs`）、API 集成测试（`server/test/api.integration.test.mjs`）与 P2 连续性集成测试（`server/test/p2.integration.test.mjs`，真实 Fastify + 临时 SQLite schema + mock 视频/ffmpeg，覆盖边界关键帧、自动重试、重新校验与人工确认），并由 GitHub Actions CI 执行测试 + 前端构建；后续补充前端组件测试并扩大后端集成测试覆盖范围。
 - 生产部署加固：认证、HTTPS、反向代理、systemd/Docker 封装与跨平台路径验证。
 - 阶段演进与问题修复细节见 [历史方案与演进记录](archive/WebGUI解决方案.md)。

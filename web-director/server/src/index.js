@@ -19,6 +19,7 @@ import * as kp from './pack-manager.js';
 import { LLM_PRESETS, presetsForSection } from '../../web/src/common/providerPresets.js';
 import { browseDirectories, createDirectory, openInExplorer } from './system.js';
 import { extractScriptText, scriptStats } from './script-text.js';
+import * as kf from './keyframes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '../../web');
@@ -449,6 +450,49 @@ app.post('/api/shots/:id/extract-frame', async (req, reply) => {
   } catch (e) {
     return bad(reply, String(e.message || e).slice(0, 240), 500);
   }
+});
+// ---- P2：连续镜头边界关键帧、一致性校验与人工处理 ----
+app.get('/api/projects/:id/keyframes', async (req, reply) => {
+  const studio = act.loadStudio(req.params.id);
+  if (!studio) return bad(reply, 'project not found', 404);
+  const boundaries = kf.summarizeBoundaries(studio, req.query?.episode_id || '', req.params.id);
+  return {
+    boundaries, count: boundaries.length, ready: boundaries.filter(b => b.ready).length,
+    defaults: { threshold: kf.DEFAULT_CONSISTENCY_THRESHOLD, retries: kf.DEFAULT_CONSISTENCY_RETRIES },
+  };
+});
+app.post('/api/projects/:id/keyframes/generate', async (req, reply) => {
+  const studio = act.loadStudio(req.params.id);
+  if (!studio) return bad(reply, 'project not found', 404);
+  const b = req.body || {};
+  const episodeId = b.episode_id || '';
+  const force = Boolean(b.force);
+  const preview = kf.summarizeBoundaries(studio, episodeId, req.params.id);
+  if (!preview.length) return bad(reply, '当前分集没有开启「接上一镜」的连续镜头边界', 400);
+  const queued = [];
+  const skipped = [];
+  for (const boundary of preview) {
+    if (boundary.ready && !force) { skipped.push(boundary.id); continue; }
+    const nextShot = studio.shots.find(s => s.id === boundary.next_shot_id);
+    queued.push(queue.enqueueTask({
+      kind: 'keyframe_generate', project_id: req.params.id,
+      episode_id: nextShot?.episode_id || episodeId || '', shot_id: boundary.next_shot_id,
+      params: { prev_shot_id: boundary.prev_shot_id, next_shot_id: boundary.next_shot_id, force },
+    }));
+  }
+  return reply.code(201).send({
+    ok: true, queued: queued.length, skipped: skipped.length, task_ids: queued.map(t => t.id),
+    skipped_boundaries: skipped,
+    boundaries: preview.map(x => ({ ...x, status: x.ready && !force ? 'ready' : 'queued' })),
+  });
+});
+app.post('/api/shots/:id/continuity/check', async (req, reply) => {
+  try { return { ok: true, ...(await kf.recheckShotContinuity(req.params.id)) }; }
+  catch (e) { return bad(reply, e.message || '一致性校验失败', e.statusCode || 400); }
+});
+app.post('/api/shots/:id/continuity/accept', async (req, reply) => {
+  try { return { ok: true, ...kf.acceptShotContinuity(req.params.id) }; }
+  catch (e) { return bad(reply, e.message || '人工确认失败', e.statusCode || 400); }
 });
 app.delete('/api/shots/:id', async (req) => bm.deleteShot(req.params.id) ? { deleted: req.params.id } : bad(reply, 'shot not found', 404));
 app.get('/api/shots/:id/setup', async (req) => get('SELECT * FROM dm_shot_setup WHERE shot_id=?', [req.params.id]));

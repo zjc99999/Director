@@ -125,13 +125,13 @@
           <input type="checkbox" v-model="useTransitions" />
           <span>启用分镜转场</span>
         </label>
-        <span class="dm-muted">按各镜「转场」字段合成：淡化 / 淡黑 / 淡白、左/右/上/下划像、左/右/上/下滑动、圆形展开/收拢、像素化、径向；其余非空文本按淡化处理</span>
+        <span class="dm-muted">按各镜「转场」字段合成：淡化 / 淡黑 / 淡白、左/右/上/下划像、左/右/上/下滑动、圆形展开/收拢、像素化、径向；其余非空文本按淡化处理。分镜里填写了「转场秒」的镜头优先使用该时长</span>
       </div>
       <div class="dm-cut-export__options">
         <span class="dm-muted">默认转场时长</span>
         <el-input-number v-model="transitionDuration" :min="0.1" :max="1.5" :step="0.1" :precision="1"
           :disabled="!useTransitions" size="small" style="width:110px" />
-        <span class="dm-muted">秒。每个转场自动限制在前/后镜时长的一半以内，且不超过 1.5 秒；转场会缩短成片总时长；关闭后全部硬切</span>
+        <span class="dm-muted">秒。仅用于未填写「转场秒」的镜头；每个转场自动限制在前/后镜时长的一半以内，且不超过 1.5 秒；转场会缩短成片总时长；关闭后全部硬切</span>
       </div>
       <div class="dm-cut-export__tools">
         <el-button size="small" @click="pickReady">勾选已有视频</el-button>
@@ -144,7 +144,7 @@
           <input type="checkbox" :checked="picked.includes(c.id)" :disabled="!c.video_url" @change="e => togglePick(c.id, e.target.checked)" />
           <b>{{ c.code || '镜 ' + c.number }}</b>
           <span>{{ c.setup?.title || '未命名分镜' }}</span>
-          <span class="dm-cut-export__tr">转场：{{ transitionLabel(c.transition) }}</span>
+          <span class="dm-cut-export__tr">转场：{{ transitionSummary(c) }}</span>
           <em>{{ c.video_url ? '已有视频' : '还没有视频' }}</em>
         </label>
       </div>
@@ -254,6 +254,11 @@ function planTransitionSec(prev, cur) {
   const d = Math.max(0.1, Math.min(1.5, wanted, dur(prev) / 2, dur(cur) / 2));
   return Number(d.toFixed(3));
 }
+function transitionSummary(c) {
+  if (transitionKind(c?.transition) === 'cut') return '硬切';
+  const custom = Number(c?.setup?.transitionSec ?? c?.transition_sec);
+  return `${transitionLabel(c?.transition)} · ${Number.isFinite(custom) && custom > 0 ? custom.toFixed(1) + ' 秒' : '默认时长'}`;
+}
 const exportSec = computed(() => {
   const list = pickedClips.value;
   if (!useTransitions.value || list.length < 2) return pickedSec.value;
@@ -295,7 +300,11 @@ function frameCaption(c, which) {
   const e = c?.extra || {};
   if (which === 'first') {
     const link = e.continuity;
-    if (c?.setup?.linkPrev && link?.enabled && link.status === 'linked' && link.first_frame_path) return `上一镜（镜${link.prev_shot_number || ''}）尾帧`;
+    if (c?.setup?.linkPrev && link?.enabled && link.status === 'linked' && link.first_frame_path) {
+      return link.source === 'boundary_keyframe'
+        ? `边界关键帧（镜${link.prev_shot_number || ''}→本镜）`
+        : `上一镜（镜${link.prev_shot_number || ''}）尾帧`;
+    }
     if (e.head_frame) return '本镜成片首帧';
     return c?.start_image ? '手动首帧 / 参考图' : '未设置';
   }
