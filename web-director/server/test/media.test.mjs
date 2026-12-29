@@ -14,6 +14,7 @@ const wfDir = path.join(tmp, 'workflows');
 fs.mkdirSync(wfDir, { recursive: true });
 // 所有模块级环境必须在动态 import 之前设置，避免碰到真实工作区与平台配置库。
 process.env.DIRECTOR_WORKSPACE = tmp;
+process.env.DIRECTOR_CONFIG_PATH = path.join(tmp, 'config.json');
 process.env.DIRECTOR_VIDEO_WORKFLOWS_DIR = wfDir;
 process.env.DIRECTOR_PLATFORM_SETTINGS_DB = path.join(tmp, 'no-platform.db');
 

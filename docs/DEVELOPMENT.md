@@ -76,6 +76,7 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 | `DIRECTOR_WORKSPACE` | Win `D:\Projects\Director\director`；其他 `~/Director/workspace` | `studio.sqlite` 与媒体工作区 |
 | `DIRECTOR_WEB_PORT` | `3000` | 监听端口 |
 | `DIRECTOR_BIND` | `127.0.0.1` | 监听地址 |
+| `DIRECTOR_CONFIG_PATH` | `web-director/config.json` | 本机引擎配置文件路径；测试与多实例部署可指向独立文件 |
 | `DIRECTOR_LLM_BASE_URL` / `DIRECTOR_LLM_API_KEY` / `DIRECTOR_LLM_MODEL` | 空 / 空 / `gpt-4o-mini` | LLM 默认配置（会被 `config.json` 覆盖） |
 | `DIRECTOR_COMFYUI_URL` | `http://127.0.0.1:8189` | ComfyUI 默认地址 |
 | `DIRECTOR_H3_BASE_URL` / `DIRECTOR_H3_API_KEY` / `DIRECTOR_H3_MODEL` | 空 / 空 / `MiniMax-Hailuo-02` | H3 直连视频默认配置 |
@@ -212,7 +213,7 @@ npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
 
 ## 8. 验证与测试
 
-仓库已有后端媒体核心自动化测试（`web-director/server/test/media.test.mjs`），尚无 API 集成测试、前端组件测试与 CI；本地验收按下述清单执行（`web-director/tools/` 为开发期本地诊断脚本与截图，已被 `.gitignore` 排除，不随仓库发布）：
+仓库已有两层后端自动化测试：媒体核心（`web-director/server/test/media.test.mjs`）与真实 API 集成（`web-director/server/test/api.integration.test.mjs`），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；尚无前端组件测试。本地验收按下述清单执行（`web-director/tools/` 为开发期本地诊断脚本与截图，已被 `.gitignore` 排除，不随仓库发布）：
 
 ```powershell
 # 1. 前端构建必须通过（当前实测 Vite 构建成功）
@@ -226,8 +227,12 @@ node --check server/src/queue.js
 
 # 3. 自动化测试（在 web-director 目录执行；等价于 npm --prefix server test）
 npm test
-# 直接运行单文件：cd server && node --test test/media.test.mjs
-# 测试使用临时工作区与本地 mock HTTP 服务，不会修改真实工作区；ffmpeg（含 libx264/AAC）需在 PATH 中或由 DIRECTOR_FFMPEG_BIN 指定
+# 直接运行单文件：
+#   cd server && node --test test/media.test.mjs
+#   cd server && node --test test/api.integration.test.mjs
+# 媒体测试使用临时工作区与本地 mock HTTP 服务；API 集成测试另在随机空闲端口启动真实 Fastify 服务，
+# 用 test/fixtures/schema.sql 在临时目录建表，并用 DIRECTOR_CONFIG_PATH 隔离 config.json，不会修改真实工作区与真实配置；
+# ffmpeg（含 libx264/AAC）需在 PATH 中或由 DIRECTOR_FFMPEG_BIN 指定（API 集成测试的 ffmpeg 读取该变量）
 
 # 4. 冒烟测试（建议使用数据库副本/临时工作区，避免改动真实项目数据）
 $env:DIRECTOR_WORKSPACE = '<已有 studio.sqlite schema 的工作区或副本>'
@@ -286,4 +291,4 @@ Invoke-WebRequest http://127.0.0.1:3105/ -UseBasicParsing # 确认返回 SPA 首
   - `chore: 更新依赖与忽略规则`
 - 一次提交只解决一个主题；前端改动附构建/页面验证结果，后端改动附冒烟接口结果与数据库副本验证说明。
 - 不提交 `web-director/config.json`、`node_modules/`、`web/dist/`、日志、工作区数据、`tools/` 与逆向分析产物。
-- 测试现状与演进：已使用 Node 内置 `node:test` 覆盖 `media.js` 的转场解析/合成与 ComfyUI/H3 首尾帧负载（本地 mock、临时目录）；后续建议针对 `project-manager`/`asset-manager`/`board-manager` 与主要 API 做集成测试（临时 SQLite + schema fixture），前端用 Vitest + Vue Test Utils，CI 至少执行构建与 `npm test`。
+- 测试现状与演进：已使用 Node 内置 `node:test` 覆盖 `media.js` 的转场解析/合成与 ComfyUI/H3 首尾帧负载（本地 mock、临时目录），并新增 `server/test/api.integration.test.mjs` 集成测试（临时 SQLite + `test/fixtures/schema.sql` + 真实 Fastify 子进程，覆盖健康检查、项目、分镜保存、抽帧、成片导出接口与配置隔离）；GitHub Actions（`.github/workflows/ci.yml`）在 Ubuntu + Node 22 上安装 ffmpeg 后执行 `npm test` 与 `npm run build`。后续建议补充前端 Vitest + Vue Test Utils 组件测试，并为 `asset-manager`/`agent` 等模块继续扩充集成用例。

@@ -299,6 +299,6 @@ flowchart LR
 - 补齐原版剩余 `/api/actions/:name` 动作、Swap/Prompt Master 等高级模块。
 - 提供可选的 schema 初始化/迁移与演示数据集，降低首次部署门槛。
 - 任务/批量状态外置（SQLite 持久化批量状态、可选并发控制），提升重启恢复与多用户能力。
-- 在现有后端媒体/转场/首尾帧注入测试（`server/test/media.test.mjs`）基础上，增加 API 集成测试、前端组件测试与 CI。
+- 已具备后端媒体/转场/首尾帧注入测试（`server/test/media.test.mjs`）、API 集成测试（`server/test/api.integration.test.mjs`，临时 SQLite + schema fixture + 真实 Fastify 服务）与 GitHub Actions CI（测试 + 前端构建）；后续补充前端组件测试并扩大后端集成测试覆盖范围。
 - 生产部署加固：认证、HTTPS、反向代理、systemd/Docker 封装与跨平台路径验证。
 - 阶段演进与问题修复细节见 [历史方案与演进记录](archive/WebGUI解决方案.md)。

@@ -3,7 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_PATH = path.resolve(__dirname, '../../config.json');
+// 默认读写仓库内 web-director/config.json；测试或自定义部署可用 DIRECTOR_CONFIG_PATH 指向独立文件。
+const CONFIG_PATH = path.resolve(process.env.DIRECTOR_CONFIG_PATH || path.join(__dirname, '../../config.json'));
 
 const DEFAULTS = {
   llm: {

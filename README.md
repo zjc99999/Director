@@ -73,7 +73,7 @@ Director/
    │  ├─ src/media.js                # ComfyUI / Tela / H3 / ffmpeg / 离线渲染
    │  ├─ src/platform-settings.js    # 原平台全局配置桥
    │  ├─ src/{config,system,script-text,audio-normalize,events}.js
-   │  └─ test/                       # node:test 自动化测试（转场/合成/首尾帧注入）
+   │  └─ test/                       # node:test 自动化测试（媒体核心 + API 集成）与 schema fixture
    └─ web/                           # Vue 3 前端
       ├─ src/views/                  # Home / Topic / Outline / Script / Assets / Board / Pack / Cut …
       ├─ src/components/             # StageAgentDock、批量进度、服务配置、工作流编辑器等
@@ -142,7 +142,12 @@ cd web-director
 npm test                             # 等价于 npm --prefix server test，即 node --test test/*.test.mjs
 ```
 
-当前覆盖 `transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与注入、H3 视频首/尾帧 data URL 提交与成片下载。测试使用临时目录与本地 mock HTTP 服务，不读写真实工作区、不调用外部模型；其中合成与抽帧用例需要 PATH 中或 `DIRECTOR_FFMPEG_BIN` 指定的 ffmpeg（含 libx264/AAC）可用。
+当前分为两层：
+
+- **媒体核心**（`server/test/media.test.mjs`）：`transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与注入、H3 视频首/尾帧 data URL 提交与成片下载。
+- **API 集成**（`server/test/api.integration.test.mjs`）：在随机空闲端口启动真实 Fastify 服务，用 `server/test/fixtures/schema.sql` 在临时目录创建 SQLite 结构，覆盖健康检查、项目创建与参数校验、分镜保存（setup/extra 合并与设定历史）、首/尾帧抽取接口与媒体访问、成片导出接口（启用转场与硬切两条路径，校验 MP4 时长、导出记录与文件下载）以及配置读写隔离。
+
+测试使用临时工作区、临时配置（`DIRECTOR_CONFIG_PATH`）与本地 mock HTTP 服务，不读写真实工作区、不调用外部模型；其中合成、抽帧与导出用例需要 PATH 中或测试环境变量 `DIRECTOR_FFMPEG_BIN` 指定的 ffmpeg（含 libx264/AAC）可用。仓库已配置 GitHub Actions（`.github/workflows/ci.yml`），在 push/PR 时于 Ubuntu + Node 22 上执行后端测试与前端构建。
 
 ### 6. Windows 后台服务脚本
 
@@ -181,6 +186,7 @@ DIRECTOR_WORKSPACE="$HOME/Director/workspace" DIRECTOR_WEB_PORT=3000 DIRECTOR_BI
 | `DIRECTOR_WORKSPACE` | Windows `D:\Projects\Director\director` / 其他 `~/Director/workspace` | 数据工作区目录 |
 | `DIRECTOR_WEB_PORT` | `3000` | Web 服务端口 |
 | `DIRECTOR_BIND` | `127.0.0.1` | 监听地址 |
+| `DIRECTOR_CONFIG_PATH` | `web-director/config.json` | 本机引擎配置文件路径；测试与多实例部署可指向独立文件 |
 | `DIRECTOR_LLM_BASE_URL` / `DIRECTOR_LLM_API_KEY` / `DIRECTOR_LLM_MODEL` | 空 / 空 / `gpt-4o-mini` | LLM 默认值（`config.json` 中同名字段会覆盖） |
 | `DIRECTOR_COMFYUI_URL` | `http://127.0.0.1:8189` | ComfyUI 地址 |
 | `DIRECTOR_H3_BASE_URL` / `DIRECTOR_H3_API_KEY` / `DIRECTOR_H3_MODEL` | 空 / 空 / `MiniMax-Hailuo-02` | H3 直连视频 API 默认值 |

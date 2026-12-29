@@ -170,7 +170,7 @@ flowchart LR
 ## 11. 已知限制
 
 - 必须使用原桌面端初始化过的 SQLite 表结构；WebGUI 不负责建表/迁移。
-- 已有后端媒体核心自动化测试（`web-director/server/test/media.test.mjs`，覆盖转场计划、硬切/淡化合成时长、ComfyUI 与 H3 首尾帧注入；`npm test` 运行），但尚无 API 集成测试、前端组件测试与 CI；前端构建可验证，真实生成类功能仍需与外部服务联调。
+- 已有后端媒体核心自动化测试（`web-director/server/test/media.test.mjs`，覆盖转场计划、硬切/淡化合成时长、ComfyUI 与 H3 首尾帧注入）与 API 集成测试（`web-director/server/test/api.integration.test.mjs`，覆盖项目、分镜保存、抽帧、成片导出接口与配置隔离），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；`npm test` 可本地运行全部后端测试。尚无前端组件测试，真实生成类功能仍需与外部服务联调。
 - 本地模板引擎只产生规则化草稿；LLM 输出不稳时可能回退，长会话受历史窗口与上下文长度限制。
 - `server.py` 为零依赖原型，仅保留作阶段 1 参考，不是完整功能入口。
 - 设置页中部分桌面端兼容字段（外观、自动启动、云端镜像、翻译、Git 代理等）仅保存/透传，Web 端不会全部消费。
