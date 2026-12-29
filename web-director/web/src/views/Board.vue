@@ -423,7 +423,7 @@ function continuityCheckText(s) {
   const th = c.threshold != null ? `阈值 ${c.threshold}` : '阈值 —';
   const at = c.attempts ? `；共生成 ${c.attempts}${c.max_attempts ? `/${c.max_attempts}` : ''} 次${c.auto_retried ? '（含自动重试）' : ''}` : '';
   const targets = Array.isArray(c.targets) && c.targets.length
-    ? `；校验目标：${c.targets.map(t => `${t.role === 'head' ? '入镜' : '出镜'}${t.similarity != null ? ` ${t.similarity}` : ''}`).join('、')}` : '';
+    ? `；校验目标：${c.targets.map(t => `${t.role === 'head' ? '入镜' : t.role === 'tail_pre' ? '出镜前' : '出镜'}${t.similarity != null ? ` ${t.similarity}` : ''}`).join('、')}` : '';
   if (c.status === 'pass') return `通过：${sc} ≥ ${th}${at}${targets}。`;
   if (c.status === 'accepted') return `人工已确认接受本次成片（原校验 ${sc}，${th}）${at}；人工确认仅记录决策，不会改动成片文件。`;
   if (c.status === 'fail') return `未达标：${sc} < ${th}${at}${targets}。已保留本次得分最高的候选成片；可重新校验，或经人工确认后接受本次成片。`;

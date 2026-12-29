@@ -40,15 +40,22 @@ function safeId(id) { return String(id || 'item').replace(/[^a-zA-Z0-9_-]/g, '')
  */
 export async function extractVideoFrame(videoAbs, opts = {}) {
   if (!videoAbs || !fs.existsSync(videoAbs)) return '';
-  const which = opts.which === 'first' ? 'first' : 'last';
+  const which = ['first', 'last', 'prelast'].includes(opts.which) ? opts.which : 'last';
   const projectId = opts.projectId || '';
   const shotId = opts.shotId || opts.shot_id || '';
   const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated', 'frames'));
-  const out = path.join(dir, `${which === 'first' ? 'head' : 'tail'}-${safeId(shotId)}.jpg`);
-  const tmp = path.join(dir, `${which === 'first' ? 'head' : 'tail'}-${safeId(shotId)}.${process.pid}.${Date.now()}.tmp.jpg`);
+  const prefix = which === 'first' ? 'head' : which === 'prelast' ? 'pretail' : 'tail';
+  const out = path.join(dir, `${prefix}-${safeId(shotId)}.jpg`);
+  const tmp = path.join(dir, `${prefix}-${safeId(shotId)}.${process.pid}.${Date.now()}.tmp.jpg`);
   const ffmpeg = getConfig().ffmpeg?.path || 'ffmpeg';
   const tries = which === 'first'
     ? [['-i', videoAbs, '-frames:v', '1', '-q:v', '2']]
+    : which === 'prelast'
+      ? [
+          ['-sseof', '-0.6', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+          ['-sseof', '-0.35', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+          ['-sseof', '-0.18', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
+        ]
     : [
         ['-sseof', '-0.05', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
         ['-sseof', '-0.3', '-i', videoAbs, '-frames:v', '1', '-q:v', '2'],
@@ -94,7 +101,9 @@ export async function compareImageSimilarity(fileA, fileB, opts = {}) {
     '-vf', `scale=${width}:${height}:flags=area,format=rgb24`,
     '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
   ], { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, timeout: 30000 });
-  const [aRes, bRes] = await Promise.all([decode(fileA), decode(fileB)]);
+  const [aRes, bRes, dimsA, dimsB] = await Promise.all([
+    decode(fileA), decode(fileB), probeImageDimensions(fileA), probeImageDimensions(fileB),
+  ]);
   const a = aRes.stdout;
   const b = bRes.stdout;
   const expected = width * height * 3;
@@ -104,10 +113,102 @@ export async function compareImageSimilarity(fileA, fileB, opts = {}) {
   let sum = 0;
   for (let i = 0; i < expected; i++) sum += Math.abs(a[i] - b[i]);
   const mae = sum / expected;
+  // 只比较 32×18 像素会把任意竖图/多格图强行压成横向，制造“高相似度”假阳性。
+  // 宽高比不一致时按比例差扣分：轻微差异（H3 成片 576×320 vs 16:9 关键帧）不扣，
+  // 竖版 9:16 对横向 16:9 会直接降为不通过。
+  const aspectA = dimsA.width / dimsA.height;
+  const aspectB = dimsB.width / dimsB.height;
+  const aspectRatio = Math.min(aspectA, aspectB) / Math.max(aspectA, aspectB);
+  const aspectPenalty = aspectRatio >= 0.98 ? 1 : Math.max(0.1, Number((aspectRatio * aspectRatio).toFixed(4)));
+  const pixelSimilarity = Math.max(0, Math.min(1, 1 - mae / 255));
+  const similarity = pixelSimilarity * aspectPenalty;
   return {
-    similarity: Number(Math.max(0, Math.min(1, 1 - mae / 255)).toFixed(4)),
+    similarity: Number(Math.max(0, Math.min(1, similarity)).toFixed(4)),
+    pixelSimilarity: Number(pixelSimilarity.toFixed(4)),
+    aspectPenalty,
     mae: Number(mae.toFixed(2)), width, height,
+    imageA: { width: dimsA.width, height: dimsA.height },
+    imageB: { width: dimsB.width, height: dimsB.height },
   };
+}
+
+/** 用 ffmpeg 的输入信息探测图片像素尺寸（不依赖 ffprobe）。 */
+export async function probeImageDimensions(file) {
+  if (!file || !fs.existsSync(file)) throw new Error(`图片不存在：${file || '(空)'}`);
+  const ffmpeg = getConfig().ffmpeg?.path || 'ffmpeg';
+  let stderr = '';
+  try {
+    const res = await execFileAsync(ffmpeg, ['-hide_banner', '-i', file], { timeout: 15000, maxBuffer: 1024 * 1024 });
+    stderr = String(res.stderr || '');
+  } catch (e) {
+    stderr = String(e?.stderr || e?.message || '');
+  }
+  const line = stderr.split(/\r?\n/).find(l => /Stream #\d+:\d+.*: Video:/.test(l)) || stderr;
+  const m = line.match(/(\d{2,5})x(\d{2,5})(?=[,\s\]]|$)/);
+  if (!m) throw new Error('ffmpeg 未能读出图片尺寸');
+  return { width: Number(m[1]), height: Number(m[2]) };
+}
+
+const SIZE_TO_RATIO = {
+  landscape: '16:9', wide: '16:9', horizontal: '16:9', hd: '16:9',
+  portrait: '9:16', vertical: '9:16', tall: '9:16',
+  square: '1:1', cover: '9:16',
+};
+
+// ComfyUI ResolutionSelector 的选项文案（经 /object_info/ResolutionSelector 核对）。
+const RESOLUTION_RATIO_OPTIONS = {
+  '1:1': '1:1 (Square)',
+  '2:3': '2:3 (Portrait Photo)',
+  '3:2': '3:2 (Photo)',
+  '3:4': '3:4 (Portrait Standard)',
+  '4:3': '4:3 (Standard)',
+  '9:16': '9:16 (Portrait Widescreen)',
+  '16:9': '16:9 (Widescreen)',
+  '21:9': '21:9 (Ultrawide)',
+};
+
+/**
+ * 把调用方的 size/aspectRatio 落进工作流的 ResolutionSelector.aspect_ratio。
+ * media.js 以前只写提示词，导致 image workflow 无论调用方传什么都按默认 9:16 出图。
+ */
+export function applyImageAspectRatio(workflow, active, opts = {}) {
+  if (!workflow) return { applied: false, ratio: '', value: '' };
+  const raw = String(opts.aspectRatio || opts.aspect || SIZE_TO_RATIO[String(opts.size || '').toLowerCase()] || '').trim();
+  const m = raw.match(/^(\d+(?:\.\d+)?)\s*[:：\/xX]\s*(\d+(?:\.\d+)?)$/);
+  const ratio = m ? `${Number(m[1])}:${Number(m[2])}` : raw;
+  const value = RESOLUTION_RATIO_OPTIONS[ratio];
+  if (!value) return { applied: false, ratio, value: '' };
+
+  // 优先看平台保存的候选参数（未暴露给用户但属于该工作流的可填参数）。
+  const candidates = active?.workflow?.candidates || [];
+  for (const p of candidates) {
+    const key = p?.inputKey || '';
+    const hay = `${key} ${p?.label || ''} ${p?.classType || ''}`;
+    if (!/aspect_ratio|aspectRatio|resolution|ratio/i.test(hay)) continue;
+    const node = workflow[p.nodeId];
+    if (node?.inputs && typeof node.inputs[key] === 'string') {
+      node.inputs[key] = value;
+      return { applied: true, ratio, value, nodeId: String(p.nodeId), inputKey: key };
+    }
+  }
+  // 兜底：按节点类型识别 ResolutionSelector（即便候选清单未同步）。
+  for (const [nodeId, node] of Object.entries(workflow)) {
+    if (!node?.inputs) continue;
+    if (node.class_type === 'ResolutionSelector' && typeof node.inputs.aspect_ratio === 'string') {
+      node.inputs.aspect_ratio = value;
+      return { applied: true, ratio, value, nodeId, inputKey: 'aspect_ratio' };
+    }
+  }
+  // 普通宽高工作流：若没有被节点引用、直接写死的宽高，也一并按比例设置。
+  if (Number(workflow.width) > 0 && Number(workflow.height) > 0 && !active?.workflow?.file) {
+    const [w, h] = ratio.split(':').map(Number);
+    if (w > 0 && h > 0) {
+      workflow.width = w >= h ? 1280 : 720;
+      workflow.height = w >= h ? Math.round(1280 * h / w / 8) * 8 : Math.round(720 * w / h / 8) * 8;
+      return { applied: true, ratio, value, nodeId: '', inputKey: '' };
+    }
+  }
+  return { applied: false, ratio, value };
 }
 
 function comfyFirstFrameParam(p) {
@@ -151,6 +252,65 @@ function workflowSupportsH3Fl2va(workflow) {
     }
   }
   return false;
+}
+
+const compatibleGuideFrames = (frames = 22) => {
+  let n = Math.floor(Number(frames) || 22);
+  if (n < 5) return 0;
+  while (n % 17 !== 5) n--;
+  return n >= 5 ? n : 0;
+};
+
+/**
+ * H3 的原生首尾帧节点只把最后一张图钉在最后一帧，画面会在片尾突然跳变。
+ * 在 CSGlideCastCS 之后插入官方 MiniMaxH3AddGuide：把尾帧重复为一段
+ * (17k+5 帧，默认 22 帧 ≈ 0.9s) 的 guide clip 锚在片尾，让模型提前收束到尾帧。
+ * 只改本次提交的内存工作流；返回 true 表示已接管尾帧，调用方不应再把尾帧塞进
+ * CSGlideCastCS 的单帧 slots.last（否则同一帧会被重复锚定）。
+ */
+export function injectH3TailGuideClip(workflow, { h3Id, lastUploaded, frames = 22 } = {}) {
+  const amount = compatibleGuideFrames(frames);
+  if (!workflow || !h3Id || !lastUploaded || !amount) return null;
+  const h3 = workflow[h3Id];
+  if (!h3 || h3.class_type !== 'CSGlideCastCS' || !Array.isArray(h3.inputs?.vae)) return null;
+  // 找消费该 CSGlideCastCS 正面条件与潜空间的采样器，把正面条件改由 AddGuide 输出。
+  const samplers = Object.entries(workflow).filter(([id, node]) => {
+    const inputs = node?.inputs;
+    return id !== h3Id && inputs && Array.isArray(inputs.positive)
+      && String(inputs.positive[0]) === String(h3Id) && Number(inputs.positive[1]) === 1
+      && Array.isArray(inputs.latent_image)
+      && String(inputs.latent_image[0]) === String(h3Id);
+  });
+  if (!samplers.length) return null;
+  const numericIds = Object.keys(workflow).map(Number).filter(Number.isFinite);
+  const nextId = (Math.max(0, ...numericIds) + 1).toString();
+  const loadId = nextId, repeatId = String(Number(nextId) + 1), guideId = String(Number(nextId) + 2);
+  workflow[loadId] = { class_type: 'LoadImage', inputs: { image: lastUploaded } };
+  workflow[repeatId] = { class_type: 'RepeatImageBatch', inputs: { image: [loadId, 0], amount } };
+  workflow[guideId] = {
+    class_type: 'MiniMaxH3AddGuide',
+    inputs: {
+      positive: [h3Id, 1], latent: [h3Id, 3], vae: h3.inputs.vae,
+      image: [repeatId, 0], frame_idx: -amount,
+    },
+  };
+  for (const [, sampler] of samplers) sampler.inputs.positive = [guideId, 0];
+  return { amount, node: guideId };
+}
+
+const h3GuideNodeCache = new Map();
+async function comfySupportsGuideNode(base) {
+  if (h3GuideNodeCache.get(base)) return true;
+  try {
+    const res = await fetch(base + '/object_info/MiniMaxH3AddGuide', { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return false;
+    const data = await res.json();
+    const ok = !!(data && data.MiniMaxH3AddGuide);
+    if (ok) h3GuideNodeCache.set(base, true);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export function renderShotSvg(shot, index, project = {}) {
@@ -338,6 +498,7 @@ export async function comfyGenerateImage(prompt, opts = {}) {
     negative_prompt: '',
     width: 1024, height: 1024, seed: Math.floor(Math.random() * 2 ** 31), steps: 20, cfg: 7,
   };
+  const ratioInfo = applyImageAspectRatio(workflow, active, opts);
   const res = await fetch(base + '/prompt', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ prompt: workflow, client_id: 'director-web' }),
@@ -362,7 +523,7 @@ export async function comfyGenerateImage(prompt, opts = {}) {
     const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
     const abs = path.join(dir, `${safeId(prompt_id)}.png`);
     fs.writeFileSync(abs, Buffer.from(await view.arrayBuffer()));
-    return { path: relPath(abs, projectId), prompt_id, filename: img.filename };
+    return { path: relPath(abs, projectId), prompt_id, filename: img.filename, aspectRatio: ratioInfo.applied ? ratioInfo.value : '' };
   }
   throw new Error('ComfyUI 生成超时');
 }
@@ -485,7 +646,7 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
   const chainName = `Director-${String(opts.projectId || 'standalone').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'standalone'}`;
   const chainShot = String(shotId || 'local-default').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 96) || 'local-default';
   const h3Targets = [];
-  for (const node of Object.values(workflow)) {
+  for (const [nodeId, node] of Object.entries(workflow)) {
     if (!node?.inputs || typeof node.inputs !== 'object') continue;
     if (node.class_type === 'CSGlideDeskCS' && typeof node.inputs.desk_data === 'string') {
       try {
@@ -507,7 +668,7 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
         // 不携带从别处导入的旧 clip_xxxx（否则会触发 _SegBindingLost）。
         d.chain = { ...(d.chain || {}), name: chainName, clip: '', shot: chainShot };
         node.inputs.h3_data = JSON.stringify(d);
-        h3Targets.push({ node, data: d });
+        h3Targets.push({ id: nodeId, node, data: d });
       } catch {}
     }
   }
@@ -541,12 +702,24 @@ export async function comfyGenerateVideo(prompt, opts = {}) {
       }
       if (uploaded.first || uploaded.last) {
         h3Mode = 'fl2va';
-        for (const { node, data: d } of h3Targets) {
+        const tailGuideFrames = compatibleGuideFrames(opts.h3TailGuideFrames ?? 22);
+        const guideSupported = !!(uploaded.last && tailGuideFrames && await comfySupportsGuideNode(base));
+        let tailGuideApplied = null;
+        for (const { id, node, data: d } of h3Targets) {
           // h3_data 已在上面按镜头更新了 length / chain.shot，这里只改模式与首尾帧槽位。
           d.mode = 'fl2va';
           d.slots = d.slots && typeof d.slots === 'object' ? d.slots : {};
           d.slots.first = uploaded.first ? { file: uploaded.first } : {};
-          d.slots.last = uploaded.last ? { file: uploaded.last } : {};
+          // 能插入片尾 guide clip 时接管尾帧，不再同时写单帧槽位以免重复锚定同一帧。
+          let guide = null;
+          if (uploaded.last && guideSupported) {
+            guide = injectH3TailGuideClip(workflow, { h3Id: id, lastUploaded: uploaded.last, frames: tailGuideFrames });
+            if (guide) {
+              tailGuideApplied = { applied: true, frames: guide.amount, node: guide.node };
+              frameInput.tailGuide = tailGuideApplied;
+            }
+          }
+          d.slots.last = uploaded.last && !guide ? { file: uploaded.last } : {};
           node.inputs.h3_data = JSON.stringify(d);
         }
         if (uploaded.first) {

@@ -482,20 +482,23 @@ async function execute(task, params) {
             await mixAudioIntoVideo(videoAbs, dialogueAudio, { duration });
           }
           // 抽帧文件按“本次运行 + 尝试次数”隔离，避免新一次尝试覆盖旧成片正在引用的预览帧。
-          let headTmp = '', tailTmp = '';
+          let headTmp = '', tailTmp = '', preTailTmp = '';
           if (videoAbs) {
             const frameShotId = `${shot.id}__${runToken}_a${attempt}`;
             try { tailTmp = await extractVideoFrame(videoAbs, { which: 'last', projectId, shotId: frameShotId }); } catch {}
+            if (validationTargets.some(t => t.role === 'tail')) {
+              try { preTailTmp = await extractVideoFrame(videoAbs, { which: 'prelast', projectId, shotId: frameShotId }); } catch {}
+            }
             try { headTmp = await extractVideoFrame(videoAbs, { which: 'first', projectId, shotId: frameShotId }); } catch {}
           }
           let validation = { status: 'skipped', passed: true, score: null, threshold, targets: [], reason: 'no_boundary_keyframe' };
           if (validationTargets.length) {
             validation = await evaluateShotContinuity({
-              projectId, headFrame: headTmp, tailFrame: tailTmp, targets: validationTargets, threshold,
+              projectId, headFrame: headTmp, tailFrame: tailTmp, preTailFrame: preTailTmp, targets: validationTargets, threshold,
             });
           }
           attemptLog.push({ attempt, video_path: result.path, status: validation.status, score: validation.score });
-          const candidate = { attempt, result, call, headTmp, tailTmp, validation };
+          const candidate = { attempt, result, call, headTmp, tailTmp, preTailTmp, validation };
           if (!best || Number(validation.score ?? -1) > Number(best.validation.score ?? -1)) best = candidate;
           if (validation.status !== 'fail') break;
           if (attempt < maxAttempts) {
@@ -514,6 +517,7 @@ async function execute(task, params) {
       const call = chosen.call;
       const tailFrame = chosen.tailTmp;
       const headFrame = chosen.headTmp;
+      const preTailFrame = chosen.preTailTmp;
       let finalCheck = { ...chosen.validation };
       if (validationTargets.length) {
         finalCheck = {
@@ -537,6 +541,11 @@ async function execute(task, params) {
         nextExtra.tail_frame = tailFrame;
         nextExtra.tail_frame_video = result.path;
         nextExtra.tail_frame_at = Date.now();
+      }
+      if (preTailFrame) {
+        nextExtra.pre_tail_frame = preTailFrame;
+        nextExtra.pre_tail_frame_video = result.path;
+        nextExtra.pre_tail_frame_at = Date.now();
       }
       if (headFrame) { nextExtra.head_frame = headFrame; nextExtra.head_frame_at = Date.now(); }
       nextExtra.continuity = {

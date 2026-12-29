@@ -7,7 +7,7 @@ import path from 'node:path';
 
 // 纯逻辑单测也使用临时工作区与占位文件，避免触及真实工作区数据。
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'director-keyframes-unit-'));
-for (const rel of ['generated/keyframes/x.png', 'generated/frames/head.jpg', 'generated/frames/tail.jpg']) {
+for (const rel of ['generated/keyframes/x.png', 'generated/frames/head.jpg', 'generated/frames/tail.jpg', 'generated/frames/pretail.jpg']) {
   const abs = path.join(tmp, 'media', rel);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, 'placeholder-for-path-resolution');
@@ -25,8 +25,8 @@ function makeStudio() {
     project: { id: 'prj_test', name: '边界测试', style_lock: '冷色电影写实风格' },
     assets: [asset],
     shots: [
-      { id: 'a1', episode_id: 'ep1', number: 1, visual: '林夏推门进入雨夜街道', setup: { linkPrev: false } },
-      { id: 'a2', episode_id: 'ep1', number: 2, visual: '林夏停在街角回头', setup: { linkPrev: true }, character_ids: ['as_hero'] },
+      { id: 'a1', episode_id: 'ep1', number: 1, visual: '0–3s：林夏推门进入雨夜街道。3–6s：林夏停住脚步。6–8s：林夏在街角回头。', setup: { linkPrev: false }, character_ids: ['as_hero'] },
+      { id: 'a2', episode_id: 'ep1', number: 2, visual: '林夏撑开黑伞继续前行', setup: { linkPrev: true }, character_ids: ['as_hero'] },
       { id: 'b1', episode_id: 'ep2', number: 1, visual: '白天咖啡馆内，林夏坐下', setup: { linkPrev: false } },
       { id: 'b2', episode_id: 'ep2', number: 2, visual: '林夏望向窗外', setup: { linkPrev: true }, character_ids: ['as_hero'] },
       { id: 'a3', episode_id: 'ep1', number: 3, visual: '林夏拿出手机', setup: { linkPrev: false } },
@@ -67,17 +67,26 @@ test('listBoundaries 只连接同分集内按镜号相邻且开启接上一镜�
   assert.equal(kf.listBoundaries(makeStudio(), 'ep_missing').length, 0);
 });
 
-test('边界 ID 稳定，提示词包含两镜画面、风格与角色身份锁定', () => {
+test('边界 ID 稳定，提示词只锁定上一镜结束瞬间，不提前泄露下一镜的画面与角色', () => {
   const [a, b] = kf.listBoundaries(makeStudio(), 'ep1');
   assert.equal(a.id, 'kb_a1__a2');
   assert.equal(b, undefined);
   assert.match(a.prompt, /边界关键帧/);
   assert.match(a.prompt, /冷色电影写实风格/);
-  assert.match(a.prompt, /林夏推门进入雨夜街道/);
-  assert.match(a.prompt, /林夏停在街角回头/);
+  assert.match(a.prompt, /开场已确立.*林夏推门进入雨夜街道/, '开场描述只作为场景/构图锚点');
+  assert.match(a.prompt, /只画最后一个瞬间的最终状态：林夏在街角回头/, '只保留最后一拍的收尾结果');
+  assert.doesNotMatch(a.prompt, /林夏停住脚步/, '中间动作过程不得混入收尾帧');
+  assert.doesNotMatch(a.prompt, /0[–-]3s：/, '时间轴写法不应直接进入边界图提示词，避免模型按分镜多格绘制');
+  assert.doesNotMatch(a.prompt, /林夏撑开黑伞继续前行/, '下一镜的后续动作不得提前写进上一镜的尾帧');
   assert.match(a.prompt, /角色「林夏」/);
   assert.match(a.prompt, /黑色短发，左眉有疤，米色风衣/);
+  assert.match(a.prompt, /下一镜才登场的角色、物件、后续动作和尚未发生的剧情不得提前出现/);
+  assert.match(a.prompt, /同一角色在画面中只出现一次/);
   assert.match(a.prompt_hash, /^[0-9a-f]{12}$/);
+  assert.doesNotMatch(a.prompt, /电影分镜剧照/);
+  assert.match(a.prompt, /不是分镜表/);
+  assert.match(a.prompt, /禁止四格\/多格拼图/);
+  assert.match(a.prompt, /横向 16:9/);
 
   // 画面变化后提示词与哈希应变化（用于判断旧关键帧是否过期）。
   const changed = makeStudio();
@@ -133,6 +142,54 @@ test('evaluateShotContinuity：无目标跳过，达标通过，低分失败，�
   });
   assert.equal(missingFrame.status, 'fail');
   assert.equal(missingFrame.targets[0].error, 'frame_extract_failed');
+});
+
+test('validateBoundaryFrameSize 拒绝竖版/四格长图，接受横向 16:9', () => {
+  assert.equal(kf.validateBoundaryFrameSize({ width: 1376, height: 768 }).ok, true);
+  assert.equal(kf.validateBoundaryFrameSize({ width: 1280, height: 720 }).ok, true);
+  assert.equal(kf.validateBoundaryFrameSize({ width: 1600, height: 900 }).ok, true);
+  const portrait = kf.validateBoundaryFrameSize({ width: 768, height: 1376 });
+  assert.equal(portrait.ok, false);
+  assert.match(portrait.error, /不是横向 16:9/);
+  assert.equal(kf.validateBoundaryFrameSize({ width: 1024, height: 1024 }).ok, false);
+  assert.equal(kf.validateBoundaryFrameSize({ width: 0, height: 0 }).ok, false);
+});
+
+test('evaluateShotContinuity 出镜增加“出镜前”抽帧校验，拦截最后一帧突然跳变', async () => {
+  const targets = [{ role: 'tail', boundary_id: 'kb_x', keyframe: 'generated/keyframes/x.png' }];
+  const abrupt = await kf.evaluateShotContinuity({
+    threshold: 0.72,
+    tailFrame: 'generated/frames/tail.jpg',
+    preTailFrame: 'generated/frames/pretail.jpg',
+    targets,
+    compare: async (file) => ({ similarity: path.basename(file) === 'tail.jpg' ? 0.96 : 0.43 }),
+  });
+  assert.equal(abrupt.status, 'fail');
+  assert.equal(abrupt.targets.length, 2);
+  assert.deepEqual(abrupt.targets.map(t => t.role), ['tail', 'tail_pre']);
+  assert.equal(abrupt.targets[1].similarity, 0.43);
+  assert.equal(abrupt.score, 0.43);
+
+  const smooth = await kf.evaluateShotContinuity({
+    threshold: 0.72,
+    tailFrame: 'generated/frames/tail.jpg',
+    preTailFrame: 'generated/frames/pretail.jpg',
+    targets,
+    compare: async () => ({ similarity: 0.88 }),
+  });
+  assert.equal(smooth.status, 'pass');
+  assert.equal(smooth.targets.length, 2);
+  assert.equal(smooth.score, 0.88);
+
+  const missingPre = await kf.evaluateShotContinuity({
+    threshold: 0.72,
+    tailFrame: 'generated/frames/tail.jpg',
+    preTailFrame: '',
+    targets,
+    compare: async () => ({ similarity: 0.9 }),
+  });
+  assert.equal(missingPre.status, 'fail');
+  assert.equal(missingPre.targets[1].error, 'pre_tail_frame_extract_failed');
 });
 
 after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} });

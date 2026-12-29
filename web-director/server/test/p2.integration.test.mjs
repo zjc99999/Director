@@ -330,8 +330,12 @@ test('P2 闭环：首次一致性未达标自动重试，保留最佳候选并�
   assert.equal(check.attempt_log[0].status, 'fail');
   assert.equal(check.attempt_log[1].status, 'pass');
   assert.ok(check.score >= 0.72, `最终相似度应达标，实际 ${check.score}`);
-  assert.equal(check.targets.length, 2);
-  assert.deepEqual(check.targets.map(t => t.role).sort(), ['head', 'tail']);
+  assert.equal(check.targets.length, 3, '入镜 + 出镜最后一帧 + 出镜前抽帧');
+  assert.deepEqual(check.targets.map(t => t.role).sort(), ['head', 'tail', 'tail_pre']);
+  const preTail = check.targets.find(t => t.role === 'tail_pre');
+  assert.equal(preTail.passed, true);
+  assert.ok(preTail.similarity >= 0.72);
+  assert.ok(shotB.extra.pre_tail_frame, '应写回出镜前抽帧，便于人工复查');
   assert.equal(shotB.extra.continuity.source, 'boundary_keyframe');
   assert.equal(shotB.extra.continuity.status, 'linked');
   assert.equal(shotB.extra.continuity.boundary_check.status, 'pass');

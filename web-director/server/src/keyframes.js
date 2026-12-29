@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { get, run, parseJson, resolveMediaRoot, safeMediaPath } from './db.js';
-import { comfyGenerateImage, extractVideoFrame, compareImageSimilarity } from './media.js';
+import { comfyGenerateImage, extractVideoFrame, compareImageSimilarity, probeImageDimensions } from './media.js';
 import { loadStudio } from './actions.js';
 
 export const DEFAULT_CONSISTENCY_THRESHOLD = 0.72;
@@ -45,6 +45,28 @@ function shotPromptText(shot) {
   return String(shot?.visual || shot?.prompt?.prompt || shot?.prompt || shot?.setup?.title || '').trim();
 }
 
+/** visual 常用“0–3s：…。6–8s：…”描述整镜动作；边界帧需要开场构图锚点与收尾瞬间。 */
+function beatTexts(shot) {
+  const raw = shotPromptText(shot);
+  const re = /(?:^|[。；\n])\s*\d+(?:\.\d+)?\s*(?:s|秒)?\s*[–—~～至到-]\s*\d+(?:\.\d+)?\s*(?:s|秒)?\s*[：:]\s*/g;
+  const hits = [];
+  let m;
+  while ((m = re.exec(raw))) hits.push({ contentStart: m.index + m[0].length, start: m.index });
+  const texts = hits.map((h, i) => raw.slice(h.contentStart, i + 1 < hits.length ? hits[i + 1].start : raw.length).trim()).filter(Boolean);
+  return texts.length ? texts : [raw];
+}
+
+function finalBeatText(shot) {
+  const beats = beatTexts(shot);
+  // 只取最后一拍的最终动作/结果；前一拍多是过程（走来、摇晃、伸手），混入反而会让收尾帧回退到动作前状态。
+  return beats[beats.length - 1].slice(0, 280) || '保持上一镜画面';
+}
+
+function openingBeatText(shot) {
+  const beats = beatTexts(shot);
+  return beats.length > 1 ? beats[0].slice(0, 260) : '';
+}
+
 function identityLocks(studio, shots) {
   const assets = new Map((studio?.assets || []).map(a => [a.id, a]));
   const parts = [];
@@ -63,19 +85,43 @@ function identityLocks(studio, shots) {
   return parts;
 }
 
-/** Build one shared prompt for an outgoing/incoming boundary keyframe. */
+/**
+ * Build the shared boundary keyframe prompt. 边界帧就是“上一镜的最后一帧”，
+ * 因此只以 prev 的画面/角色/场景为准；next 只是将来从这张图继续开演。
+ * 把 next 的后续动作也写进来会提前泄露下一镜的角色与事件（例如上一镜只有
+ * 一只小鸟，下一镜才登场的狼和猫却出现在尾帧），H3 只能在最后几帧硬切过去。
+ */
 export function buildBoundaryKeyframePrompt(studio, prev, next) {
   const project = studio?.project || {};
-  const locks = identityLocks(studio, [prev, next]);
+  const locks = identityLocks(studio, [prev]);
   const lines = [
-    '电影分镜剧照，横向 16:9 构图，单帧画面；无文字、无水印、无分屏、无边框。',
+    '一幅完整的电影画面静帧，横向 16:9 宽银幕构图；全幅只有一个连续场景、一个机位、一个瞬间，不是分镜表、不是多张剧照。',
+    '画面必须是一张普通的单幅横图；禁止四格/多格拼图、漫画格、故事板、上下分屏、左右分屏、画中画，禁止文字、水印和边框。',
     `项目整体风格：${String(project.style_lock || project.name || '电影感写实').slice(0, 300)}。`,
     locks.length ? `身份、服装、道具与场景布局锁定：${locks.join('；')}。` : '',
-    `上一镜（第 ${prev.number ?? '?'} 镜）的画面与动作：${shotPromptText(prev).slice(0, 420) || '承接上一镜画面'}。`,
-    `下一镜（第 ${next.number ?? '?'} 镜）的画面与动作：${shotPromptText(next).slice(0, 420) || '进入下一镜画面'}。`,
-    '请生成一张承上启下的“边界关键帧”：它既是上一镜的结束画面，也是下一镜的开头画面。角色外貌、服装、发型、道具、年龄感、场景布局、光线方向与色调必须严格一致；人物站位与动作处于两镜衔接的瞬间，不切换场景，不突然改变机位方向。只输出这一张可同时作为两镜首尾帧的干净画面。',
+    openingBeatText(prev) ? `先沿用第 ${prev.number ?? '?'} 镜开场已确立的场景、构图、机位、站位区域与光线色调（仅作场景/机位锚点，不是要画的动作）：${openingBeatText(prev)}。` : '',
+    `以第 ${prev.number ?? '?'} 镜（上一镜）的画面为准，生成它结束瞬间的“边界关键帧”，这一张图也将是下一镜（第 ${next?.number ?? '?'} 镜）的开头画面。收尾阶段只画最后一个瞬间的最终状态：${finalBeatText(prev)}。把此前拍的动作收束为静止结果，不要画出完整动作过程。`,
+    '只画这一镜收尾时已经出现在画面中的角色、道具与场景状态。下一镜才登场的角色、物件、后续动作和尚未发生的剧情不得提前出现，也不要把下一镜的镜头角度或站位拼进来。',
+    '同一角色在画面中只出现一次；禁止把同一角色重复画成两个或更多，禁止连续动作分解、时间切片或把前后不同阶段的身体姿态拼进同一张图。画面应停留在一个自然、稳定的收尾瞬间，便于下一镜从同一画面继续运动。',
+    '角色外貌、服装、发型、道具、年龄感、场景布局、光线方向与色调必须与本镜一致；只输出一幅完整画面，不切换场景或机位。',
+    '最终成品是单张 16:9 横幅剧照，宽高比约 1.78:1，画面铺满整张图；不是竖向长图、不是多格拼图、不是两半拼接。',
   ];
   return lines.filter(Boolean).join('\n');
+}
+
+/** 边界关键帧必须是横向 16:9 的单幅画面（拒绝竖图/多格长图混入首尾帧链路）。 */
+export function validateBoundaryFrameSize(dims, tolerance = 0.06) {
+  const width = Number(dims?.width) || 0;
+  const height = Number(dims?.height) || 0;
+  if (width <= 0 || height <= 0) return { ok: false, error: '无法读取生成关键帧的像素尺寸' };
+  const target = 16 / 9;
+  const actual = width / height;
+  const ok = actual >= target * (1 - tolerance) && actual <= target * (1 + tolerance);
+  return {
+    ok, width, height,
+    aspect: Number(actual.toFixed(4)),
+    error: ok ? '' : `生成的边界关键帧不是横向 16:9 单幅画面（实际 ${width}×${height}，宽高比 ${actual.toFixed(2)}）；请检查图片工作流的 ResolutionSelector.aspect_ratio 是否生效`,
+  };
 }
 
 /** All continuous boundaries (shot[i+1] has “接上一镜” enabled), sorted by shot number. */
@@ -210,9 +256,24 @@ export async function ensureBoundaryKeyframe(studio, prevId, nextId, opts = {}) 
   }
   const generator = opts.generateImage || comfyGenerateImage;
   let generated;
+  let frameDims = null;
   try {
-    generated = await generator(boundary.prompt, { projectId, isCancelled: opts.isCancelled, seed: opts.seed });
+    generated = await generator(boundary.prompt, {
+      projectId, isCancelled: opts.isCancelled, seed: opts.seed,
+      size: 'landscape', aspectRatio: '16:9',
+    });
     if (opts.isCancelled?.()) throw new Error('任务已取消');
+    const preAbs = absUnderMedia(String(generated?.path || ''), projectId);
+    if (!preAbs || !/\.(png|jpe?g|webp)$/i.test(preAbs)) {
+      throw new Error('图片生成服务未返回可用的 PNG/JPG/WebP 关键帧文件');
+    }
+    // 生成服务可能不认 aspectRatio（或用户换成了不支持分辨率选择的工作流）。
+    // 复制/登记前校验实际像素尺寸，避免竖图四格长图进入边界首尾帧链路。
+    const inspect = opts.inspectImage || probeImageDimensions;
+    const dims = await inspect(preAbs);
+    const check = validateBoundaryFrameSize(dims);
+    if (!check.ok) throw new Error(check.error);
+    frameDims = { width: check.width, height: check.height, aspect: check.aspect };
   } catch (e) {
     if (opts.isCancelled?.()) throw e;
     const error = String(e?.message || e).slice(0, 300);
@@ -237,16 +298,21 @@ export async function ensureBoundaryKeyframe(studio, prevId, nextId, opts = {}) 
   const base = {
     boundary_id: boundary.id, status: 'ready', path: rel,
     prompt_hash: boundary.prompt_hash, prompt: boundary.prompt,
+    width: frameDims?.width || null, height: frameDims?.height || null, aspect: frameDims?.aspect || null,
     backend: opts.backend || 'comfyui', created_at: Date.now(),
     prev_shot_id: boundary.prev.id, next_shot_id: boundary.next.id,
     prev_number: boundary.prev.number, next_number: boundary.next.number,
   };
   writeBoundaryKeyframe(boundary.prev.id, boundary.next.id, { ...base, role: 'tail' }, { ...base, role: 'head' });
-  return boundaryResult(boundary, rel, { ok: true, reused: false });
+  return boundaryResult(boundary, rel, { ok: true, reused: false, width: frameDims?.width || null, height: frameDims?.height || null });
 }
 
-/** Compare a shot's extracted boundary frames against the planned keyframe targets. */
-export async function evaluateShotContinuity({ projectId = '', headFrame = '', tailFrame = '', targets = [], threshold, compare } = {}) {
+/**
+ * Compare a shot's extracted boundary frames against the planned keyframe targets.
+ * 尾帧目标会额外校验“出镜前约 0.6s 的一帧”：H3 fl2va 把尾帧锚在最后一帧，
+ * 只看最后一帧无法识别“前面完全没靠近、最后一帧突然跳过去”的假通过。
+ */
+export async function evaluateShotContinuity({ projectId = '', headFrame = '', tailFrame = '', preTailFrame, targets = [], threshold, compare } = {}) {
   const th = normalizeThreshold(threshold);
   const list = Array.isArray(targets) ? targets : [];
   if (!list.length) {
@@ -257,27 +323,41 @@ export async function evaluateShotContinuity({ projectId = '', headFrame = '', t
   let failed = false;
   let errored = false;
   for (const t of list) {
-    const extracted = t.role === 'head' ? headFrame : tailFrame;
-    const row = {
-      role: t.role === 'head' ? 'head' : 'tail', boundary_id: t.boundary_id || '',
-      keyframe: t.keyframe || '', extracted: extracted || '', similarity: null, passed: false,
-    };
-    const kAbs = absUnderMedia(t.keyframe, projectId);
-    const eAbs = absUnderMedia(extracted, projectId);
-    if (!kAbs) { row.error = 'boundary_keyframe_missing'; failed = true; rows.push(row); continue; }
-    if (!eAbs) { row.error = 'frame_extract_failed'; failed = true; rows.push(row); continue; }
-    try {
-      const r = await cmp(eAbs, kAbs);
-      const sim = Number(r?.similarity);
-      if (!Number.isFinite(sim)) throw new Error('相似度结果无效');
-      row.similarity = Number(Math.max(0, Math.min(1, sim)).toFixed(4));
-      row.passed = row.similarity >= th;
-      if (!row.passed) failed = true;
-    } catch (e) {
-      row.error = String(e?.message || e).slice(0, 180);
-      errored = true;
+    const role = t.role === 'head' ? 'head' : 'tail';
+    const checks = [{ role, extracted: role === 'head' ? headFrame : tailFrame }];
+    if (role === 'tail' && preTailFrame !== undefined && preTailFrame !== null) {
+      checks.push({ role: 'tail_pre', extracted: preTailFrame });
     }
-    rows.push(row);
+    for (const spec of checks) {
+      const row = {
+        role: spec.role, boundary_id: t.boundary_id || '',
+        keyframe: t.keyframe || '', extracted: spec.extracted || '', similarity: null, passed: false,
+      };
+      const kAbs = absUnderMedia(t.keyframe, projectId);
+      const eAbs = absUnderMedia(spec.extracted, projectId);
+      if (!kAbs) { row.error = 'boundary_keyframe_missing'; failed = true; rows.push(row); continue; }
+      if (!eAbs) {
+        row.error = spec.role === 'tail_pre' ? 'pre_tail_frame_extract_failed' : 'frame_extract_failed';
+        failed = true; rows.push(row); continue;
+      }
+      try {
+        const r = await cmp(eAbs, kAbs);
+        const sim = Number(r?.similarity);
+        if (!Number.isFinite(sim)) throw new Error('相似度结果无效');
+        row.similarity = Number(Math.max(0, Math.min(1, sim)).toFixed(4));
+        row.passed = row.similarity >= th;
+        if (!row.passed) failed = true;
+        if (r?.imageA || r?.imageB) {
+          row.image_a = r.imageA || null;
+          row.image_b = r.imageB || null;
+          if (r.aspectPenalty != null) row.aspect_penalty = r.aspectPenalty;
+        }
+      } catch (e) {
+        row.error = String(e?.message || e).slice(0, 180);
+        errored = true;
+      }
+      rows.push(row);
+    }
   }
   const numeric = rows.map(r => r.similarity).filter(v => typeof v === 'number');
   const score = numeric.length ? Number(Math.min(...numeric).toFixed(4)) : null;
@@ -315,6 +395,7 @@ export async function recheckShotContinuity(shotId) {
   }
   let headFrame = extra.head_frame || '';
   let tailFrame = extra.tail_frame || '';
+  let preTailFrame = extra.pre_tail_frame || '';
   if (targets.some(t => t.role === 'head')) {
     const f = await extractVideoFrame(videoAbs, { which: 'first', projectId: row.project_id, shotId });
     if (!f) { const err = new Error('抽取成片首帧失败，请检查 ffmpeg 是否可用'); err.statusCode = 500; throw err; }
@@ -324,10 +405,17 @@ export async function recheckShotContinuity(shotId) {
     const f = await extractVideoFrame(videoAbs, { which: 'last', projectId: row.project_id, shotId });
     if (!f) { const err = new Error('抽取成片尾帧失败，请检查 ffmpeg 是否可用'); err.statusCode = 500; throw err; }
     tailFrame = f; extra.tail_frame = f; extra.tail_frame_video = rawRef; extra.tail_frame_at = Date.now();
+    const pf = await extractVideoFrame(videoAbs, { which: 'prelast', projectId: row.project_id, shotId });
+    if (pf) {
+      preTailFrame = pf; extra.pre_tail_frame = pf; extra.pre_tail_frame_video = rawRef; extra.pre_tail_frame_at = Date.now();
+    } else {
+      preTailFrame = '';
+      delete extra.pre_tail_frame;
+    }
   }
   const prevCheck = extra.continuity_check || {};
   const result = await evaluateShotContinuity({
-    projectId: row.project_id, headFrame, tailFrame, targets,
+    projectId: row.project_id, headFrame, tailFrame, preTailFrame, targets,
     threshold: normalizeThreshold(prevCheck.threshold),
   });
   extra.continuity_check = {

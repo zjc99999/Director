@@ -143,10 +143,10 @@ cd web-director
 npm test                             # 等价于 npm --prefix server test，即 node --test test/*.test.mjs
 ```
 
-当前分为四组 `node:test` 用例（共 19 项）：
+当前分为四组 `node:test` 用例（共 24 项）：
 
-- **媒体核心**（`server/test/media.test.mjs`）：`transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与暴露参数注入、BanZhang H3 `CSGlideCastCS` 工作流自动切 `fl2va` 并写入 `h3_data.slots` 与 `chain` 身份（含仅 ref2va 权重时明确跳过）、H3 直连视频首/尾帧 data URL 提交与成片下载。
-- **关键帧单元**（`server/test/keyframes.unit.test.mjs`）：`listBoundaries` 的分集隔离与多集排序、边界提示词哈希稳定性、阈值/重试次数规范化、`boundaryStatus`（ready/stale/missing/failed）与 `evaluateShotContinuity` 的 pass/fail/skipped/error 分支（通过注入模拟比较器，不依赖真实 ffmpeg）。
+- **媒体核心**（`server/test/media.test.mjs`）：`transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与暴露参数注入、BanZhang H3 `CSGlideCastCS` 工作流自动切 `fl2va` 并写入 `h3_data.slots` 与 `chain` 身份（含仅 ref2va 权重时明确跳过）、H3 尾部用原生 `MiniMaxH3AddGuide` + `RepeatImageBatch` 把尾帧做成 22 帧 guide clip、按 `size/aspectRatio` 设置图片工作流画幅、相似度宽高比惩罚，以及 H3 直连视频首/尾帧 data URL 提交与成片下载。
+- **关键帧单元**（`server/test/keyframes.unit.test.mjs`）：`listBoundaries` 的分集隔离与多集排序、边界提示词哈希稳定性、边界帧只承接上一镜（开场只作场景/构图锚点、只写最后一拍收尾动作，不泄露下一镜角色或动作）、横向单幅尺寸校验、出镜前抽帧预检、阈值/重试次数规范化、`boundaryStatus` 与 `evaluateShotContinuity` 的 pass/fail/skipped/error 分支。
 - **API 集成**（`server/test/api.integration.test.mjs`）：在随机空闲端口启动真实 Fastify 服务，用 `server/test/fixtures/schema.sql` 在临时目录创建 SQLite 结构，覆盖健康检查、项目创建与参数校验、分镜保存（setup/extra 合并与设定历史）、首/尾帧抽取接口与媒体访问、成片导出接口（启用转场与硬切两条路径，校验 MP4 时长、导出记录与文件下载）以及配置读写隔离。
 - **P2 连续性集成**（`server/test/p2.integration.test.mjs`）：真实 Fastify + 临时 SQLite schema + 本地 mock 视频/ffmpeg，覆盖边界关键帧接口与 `keyframe_generate` 任务产出、`shot_video` 首尾边界关键帧注入与低相似度自动重试（每次重试使用新种子）、保留最佳候选、`continuity/recheck` 与 `continuity/accept` 人工确认，以及批量视频任务透传阈值/重试参数。
 
@@ -211,7 +211,7 @@ DIRECTOR_WORKSPACE="$HOME/Director/workspace" DIRECTOR_WEB_PORT=3000 DIRECTOR_BI
 
 - 当前任务队列为**进程内串行队列**（状态持久化在 `dm_tasks`），服务重启会把运行中的任务标记为失败（`服务重启中断`），需要重新提交。
 - 视频/图片/音频/成片依赖外部服务与 ffmpeg；不可用时会按功能降级（SVG 资产卡、离线分镜播放器、HTML 成片播放器、视频模型自带音频等），并在任务详情中记录原因。
-- 镜头衔接依赖上一镜已有成片：批量生成按镜号顺序入队，跨批次操作时需先确认上一镜已生成完成；上一镜无成片或抽帧失败时会回退到手动首帧，并被记录在镜头卡片与任务详情中。普通 ComfyUI 视频工作流需暴露首/尾帧参数才会注入，否则按工作流默认生成并告警；BanZhang `CSGlideCastCS` 工作流（如「minimax h3-三采-1224」）会自动切 `fl2va` 并写入 `h3_data.slots.first/last`，无需额外暴露参数。若仅使用 ref2va 权重，首/尾帧会被明确标记为跳过；若工作流缺少合法的 `h3_data.chain` 身份，ComfyUI 侧续拍归档会报错。
+- 镜头衔接优先使用边界关键帧，不要求上一镜先有成片；上一镜无成片或抽帧失败时会回退到手动首帧，并被记录在镜头卡片与任务详情中。普通 ComfyUI 视频工作流需暴露首/尾帧参数才会注入，否则按工作流默认生成并告警；BanZhang `CSGlideCastCS` 工作流（如「minimax h3-三采-1224」）会自动切 `fl2va` 并写入 `h3_data.slots.first`，检测到原生 `MiniMaxH3AddGuide` 时还会把尾帧重复成 22 帧 guide clip 锚在片尾，避免最后一帧突跳，无需额外暴露参数。若仅使用 ref2va 权重，首/尾帧会被明确标记为跳过；若工作流缺少合法的 `h3_data.chain` 身份，ComfyUI 侧续拍归档会报错。
 - 项目不包含自动化建表/迁移脚本；数据兼容性以原桌面端生成的 schema 为前提。
 - 仓库目前未附带开源许可证，公开发布前请确认授权与许可证选择。
 
