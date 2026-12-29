@@ -277,6 +277,8 @@ function normalizeShot(s, index = 0, pid = '') {
   if (out.visual === undefined && out.visuals !== undefined) out.visual = out.visuals;
   if (!out.number) out.number = Number(String(out.id || '').replace(/\D/g, '')) || index + 1;
   if (!out.prompt && out.prompt_detail && typeof out.prompt_detail === 'string') out.prompt = out.prompt_detail;
+  // Agent 分镜提案可能直接携带 H3 视频提示词正文但未带 promptStatus，采纳时同步状态避免卡片误显示「未生成」
+  if (out.prompt_status === undefined && typeof out.prompt === 'string' && out.prompt.trim()) out.prompt_status = 'ready';
   if (pid) out.episode_id = resolveEpisodeId(pid, out);
   const validAsset = (id, type) => {
     if (!id || typeof id !== 'string') return false;

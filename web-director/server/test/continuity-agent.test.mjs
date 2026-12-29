@@ -114,3 +114,17 @@ test('应用 Agent 分镜提案时默认开启接上一镜；显式 false 与自
   actions.applyProposal(makeBoardProposal(freePid, freeEp, shots), 'applied');
   assert.ok(shotsOf(freePid).every(s => !s.setup?.linkPrev), '自由创作模式不应自动接上一镜');
 });
+
+test('采纳带 H3 提示词的分镜提案时同步 prompt_status=ready，显式状态受尊重', () => {
+  const pid = actions.createProject({ name: '提示词状态同步测试' }).id;
+  const epId = insertEpisode(pid);
+  actions.applyProposal(makeBoardProposal(pid, epId, [
+    { number: 1, visual: '开场', prompt: '【subject_definitions】<Subject 1>＝<Picture 1> 木屋' },
+    { number: 2, visual: '承接', prompt: '【subject_definitions】<Subject 1>＝<Picture 1> 木屋', promptStatus: 'empty' },
+    { number: 3, visual: '仅画面' },
+  ]), 'applied');
+  const byNumber = new Map(shotsOf(pid).map(s => [Number(s.number), s]));
+  assert.equal(byNumber.get(1).prompt_status, 'ready');
+  assert.equal(byNumber.get(2).prompt_status, 'empty');
+  assert.equal(byNumber.get(3).prompt_status, 'empty');
+});
