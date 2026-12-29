@@ -1,0 +1,277 @@
+# 开发文档
+
+> 适用版本：Director Web Studio 0.1。  
+> 相关文档：[README](../README.md) · [设计文档](DESIGN.md) · [功能说明](FEATURES.md) · [使用操作指南](USER_GUIDE.md)
+
+## 1. 环境准备
+
+| 组件 | 要求 | 说明 |
+| --- | --- | --- |
+| Node.js | **≥ 22.5**（实测 v26.15.0） | 后端依赖内置 `node:sqlite`（`DatabaseSync`），不需要 `better-sqlite3` |
+| npm | ≥ 10（实测 11.21.3） | 安装依赖与运行脚本 |
+| ffmpeg | 可选 | 成片导出；路径在设置页或 `config.json` 的 `ffmpeg.path` 配置 |
+| ComfyUI | 可选 | 图片/音频/视频工作流出图；默认地址 `http://127.0.0.1:8189` |
+| Tela | 可选 | 本机视频模型服务，按服务商配置自动/手动启动 |
+| LLM / H3 API | 可选 | OpenAI 兼容 LLM 与 H3 视频直连 API 的 Base URL、API Key、Model |
+| SQLite 工作区 | **必需** | 需由原桌面端初始化的 `studio.sqlite`（含 `dm_*` 表）；本项目不建表 |
+
+> 前端构建依赖 Vite 6 / Vue 3.5；如果只运行已构建产物，生产模式需要 `web/dist` 存在（仓库不跟踪构建产物，克隆后需先 `npm run build`）。
+
+## 2. 获取代码与安装
+
+```powershell
+git clone https://github.com/zjc99999/Director.git
+cd Director/web-director
+npm run install:all
+```
+
+`npm run install:all` 等价于：
+
+```powershell
+npm --prefix server install
+npm --prefix web install
+```
+
+配置初始化（任选其一）：
+
+- 启动后在「系统设置 → 通用设置 / Agent 设置 / 图片 / 音频 / 音乐 / 视频服务」中填写并保存；
+- 或复制示例后手工编辑 `web-director/config.json`：
+
+```powershell
+Copy-Item config.example.json config.json
+```
+
+## 3. 运行与调试
+
+### 3.1 生产模式（单端口）
+
+```powershell
+cd web-director
+npm run build     # 构建 web/dist
+npm start         # node server/src/index.js
+```
+
+- 默认地址：<http://127.0.0.1:3000>；健康检查：<http://127.0.0.1:3000/api/health>。
+- 若修改了前端源码或后端路由，生产运行需重启服务；后端可用 `node --watch` 调试。
+- Windows 后台运行：仓库根目录 `director-service.bat start|stop|restart|status`，或 `web-director/start-server.ps1 [-Port 3000] [-Stop]`。
+
+### 3.2 开发模式（前后端分离）
+
+```powershell
+# 终端 A
+cd web-director
+npm run dev:server        # node --watch server/src/index.js，监听 3000
+
+# 终端 B
+cd web-director
+npm run dev:web           # vite --port 5173，/api 代理到 127.0.0.1:3000
+```
+
+访问 <http://127.0.0.1:5173>。Vite 配置见 `web-director/web/vite.config.js`。
+
+### 3.3 常用环境变量
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `DIRECTOR_WORKSPACE` | Win `D:\Projects\Director\director`；其他 `~/Director/workspace` | `studio.sqlite` 与媒体工作区 |
+| `DIRECTOR_WEB_PORT` | `3000` | 监听端口 |
+| `DIRECTOR_BIND` | `127.0.0.1` | 监听地址 |
+| `DIRECTOR_LLM_BASE_URL` / `DIRECTOR_LLM_API_KEY` / `DIRECTOR_LLM_MODEL` | 空 / 空 / `gpt-4o-mini` | LLM 默认配置（会被 `config.json` 覆盖） |
+| `DIRECTOR_COMFYUI_URL` | `http://127.0.0.1:8189` | ComfyUI 默认地址 |
+| `DIRECTOR_H3_BASE_URL` / `DIRECTOR_H3_API_KEY` / `DIRECTOR_H3_MODEL` | 空 / 空 / `MiniMax-Hailuo-02` | H3 直连视频默认配置 |
+| `DIRECTOR_FFMPEG` | `ffmpeg` | ffmpeg 路径 |
+| `DIRECTOR_PLATFORM_SETTINGS_DB` | `%APPDATA%\director_master\data\prompt_master.db` | 原平台设置库 |
+| `DIRECTOR_COMFY_WORKFLOWS_DIR` / `DIRECTOR_AUDIO_WORKFLOWS_DIR` / `DIRECTOR_MUSIC_WORKFLOWS_DIR` / `DIRECTOR_VIDEO_WORKFLOWS_DIR` | 原平台配置目录下 | 各类工作流 JSON 目录 |
+
+> **优先级**：`server/src/config.js` 的 `DEFAULTS` 先取环境变量，再用 `config.json` 磁盘值覆盖；因此 `config.json` 里写死的字段优先于环境变量。若希望纯环境变量部署，请删除对应磁盘字段或不在设置页保存密钥。
+
+## 4. 代码结构与模块职责
+
+### 4.1 后端 `web-director/server/src/`
+
+| 文件 | 职责 |
+| --- | --- |
+| `index.js` | Fastify 入口：CORS、静态资源/媒体、全部 `/api/*` 路由、SSE、启动监听；启动时调用 `recoverTasks()` |
+| `db.js` | 工作区解析（`resolveWorkspace`）、`studio.sqlite` 打开与 WAL、`TABLES` 动态收集、`all/get/run`、行更新/插入辅助、`resolveMediaRoot`、`safeMediaPath` |
+| `config.js` | `config.json` 加载/合并/保存、默认可选引擎判定、`publicConfig` 脱敏 |
+| `project-manager.js` | 阶段定义与状态、选题/大纲规范化与保存、分集 reconcile/级联删除、项目创建/克隆/导入导出、封面历史、工作区校验 |
+| `actions.js` | `loadStudio` 聚合接口数据、资产/镜头/场次 upsert、提案写入与应用（`applyProposal`）、`createTask`、Agent 消息读写、`writeShotPrompt`、`applyAssetUpdate` |
+| `asset-manager.js` | 资产列表/读取/保存/删除、锁定/解锁、复制、图片与设定历史、恢复 |
+| `board-manager.js` | 镜头列表/保存/删除、集内重编号、合并镜头、设定/提示词历史与恢复 |
+| `agent.js` | `SKILLS` 技能目录、`listSkills/getSkill`、Agent 会话/消息、`runAgent`、`listProposals` |
+| `providers.js` | LLM 配置解析、多服务商选项、`llmChat`/模型列表/连通性测试、JSON 抽取、`contextSummary`、`llmGenerate`、`localGenerate` |
+| `queue.js` | 串行任务队列；任务类型 `storyboard`、`asset_image`、`asset_audio`、`shot_video`、`episode_export`；对白 TTS 缓存与混音；取消与恢复 |
+| `batch-runner.js` | 批量类型 `asset_prompt`、`shot_prompt`、`asset_image`、`asset_audio`、`shot_video`；SSE 事件、取消、防重复运行、逐项产出 |
+| `media.js` | 离线 SVG 渲染与播放器、ComfyUI 图片/音频/视频、Tela 视频、H3 直连视频、媒体能力探测、栅格化、ffmpeg 合成与混音 |
+| `platform-settings.js` | 原平台设置库读写与自动备份、服务商增删改/默认项、工作流导入与图编辑、Tela 自动启动、连接测试、模型拉取、音色列表同步 |
+| `audio-normalize.js` | 媒体 URL 规整与音频提示词规范化 |
+| `system.js` | 驱动器列表、目录浏览、新建目录、在资源管理器打开 |
+| `script-text.js` | 从上传文件（txt/md/docx 等）抽取剧本文本并统计 |
+| `events.js` | `progressBus` 与 `emitProgress`，供 SSE 推送任务/成片/导演包进度 |
+| `pack-manager.js` | 导演包列表/查找/预览/删除/导出 |
+| `server.py`（`web-director/` 根） | 阶段 1 的零依赖 Python 原型（仅作历史参考，功能远少于 Node 服务） |
+
+### 4.2 前端 `web-director/web/src/`
+
+| 路径 | 职责 |
+| --- | --- |
+| `App.vue` / `main.js` | 顶栏（项目、系统设置、任务流连接状态、工作区）、全局进度横幅与批量弹窗；应用初始化与批量恢复 |
+| `router/index.js` | 路由表：工作台、项目布局与各阶段子页、阶段会话、任务、项目设置、系统设置 |
+| `api/client.js` | axios 封装与所有 REST 端点方法 |
+| `store/studio.js` | Pinia：项目、当前 studio 聚合、健康状态、选中集/镜头、提案审批、Agent 会话、任务入队/取消、SSE 连接 |
+| `common/stages.js` | 七阶段、任务类型、快捷指令、资产快捷指令与阶段提示（与服务端阶段定义同步） |
+| `common/providerPresets.js` | 第三方服务商预设（LLM/图片/音频/音乐/视频） |
+| `common/batchClient.js` | 批量提交、SSE 订阅、运行中批量恢复 |
+| `common/progress.js` | 进度条全局状态与显示 |
+| `views/Home.vue` | 项目工作台：统计、检索/筛选/排序、置顶、新建（从选题/从剧本/自由）、导入导出、复制、删除、封面 |
+| `views/ProjectLayout.vue` | 项目壳：阶段侧栏/进度、顶栏、阶段确认/取消、提供 `directorStage` 上下文与 Agent 打开入口 |
+| `views/Topic.vue` / `Outline.vue` / `Script.vue` | 选题编辑、大纲编辑（分集）、剧本场次编辑与确认 |
+| `views/Assets.vue` | 资产分类标签、卡片/详情/JSON 属性、提示词与图片生成、锁定、上传、音色与音频库、批量操作 |
+| `views/Board.vue` | 分镜编辑、设定/提示词预览与历史、加镜/删除/合并、批量提示词/视频、导出导演包 |
+| `views/Pack.vue` / `Cut.vue` | 导演包列表/导出/预览/下载；成片预览、时间轴、导出与导出记录 |
+| `views/Stages.vue` | 阶段会话/Agent 对话记录页 |
+| `views/Tasks.vue` | 任务中心列表 |
+| `views/ProjectSettings.vue` / `Settings.vue` | 项目参数/工作区/封面等；系统设置（通用、工作空间、Agent、图片/音频/音乐/视频服务、运行状态） |
+| `components/StageAgentDock.vue` | Agent 侧栏：会话、快捷指令、消息流、提案与进度交互 |
+| `components/ProposalStrip.vue` | 提案展示与采用/拒绝 |
+| `components/BatchProgressDialog.vue` / `TaskProgressBanner.vue` | 批量与任务进度展示/取消 |
+| `components/ServiceSection.vue` / `WorkflowEditor.vue` / `TelaProviderFields.vue` | 服务商配置、ComfyUI 工作流参数图编辑、Tela 字段 |
+| 其他 | `StageCompleteMark`、`StageProgressBar`、`FolderPickerDialog`、`VoiceLibraryDialog`、`AudioGenDialog`、`EpisodeNav`、`OutlineField`、`EditableText` |
+
+## 5. API 约定
+
+- 统一前缀 `/api`；请求/响应为 JSON（上传与下载、媒体流除外）；错误体由 Fastify 返回，业务错误多带 `message` 与 `status`（如 400/404）。
+- 资源 ID 由服务端生成（前缀如 `prj_`、`pr`、`sh_` 等）；时间戳为毫秒或 ISO 字符串（按表字段原样）。
+- 静态与媒体：`GET /api/media/*`、`GET /api/media/file?path=<相对路径>&project_id=<可选>`，仅允许注册根目录内的文件；视频支持 Range。
+- API Key 仅在服务端使用；`GET/PUT /api/config` 不返回明文。
+
+### 5.1 路由分组（节选，完整以 `index.js` 为准）
+
+| 分组 | 端点 |
+| --- | --- |
+| 系统/配置 | `GET /api/health`；`GET /api/config`、`PUT /api/config`、`POST /api/config/test`、`POST /api/config/test-h3`、`GET /api/config/models`；`GET /api/llm/providers`、`POST /api/llm/test`、`GET /api/llm/models`、`POST /api/llm/select`；`GET/PUT /api/agent/settings`；`GET /api/media/capabilities`；`GET /api/system/browse`、`POST /api/system/mkdir|open-dir`；`GET /api/tables/:table` |
+| 原平台设置 | `GET/PUT /api/platform/settings`；`POST /api/platform/settings/providers`、`DELETE /api/platform/settings/providers/:section/:id`、`POST /api/platform/settings/default`；`POST /api/platform/settings/workflows/import`、`POST/PUT/DELETE /api/platform/settings/workflows/:section/:id(/graph)`；`GET /api/platform/workflows/:file`；`GET /api/platform/audio-choices`、`POST /api/platform/audio-choices/sync`；`POST /api/platform/settings/test|models`；`GET /api/provider-presets`、`PUT /api/provider-presets`；`POST /api/platform/settings/workflows/:section/:id` |
+| 项目 | `GET/POST /api/projects`、`GET/PATCH/DELETE /api/projects/:id`、`POST /api/projects/import`、`POST /api/projects/:id/workspace`、`POST /api/projects/:id/duplicate`、`GET /api/projects/:id/export`、`GET/POST/DELETE` 成品/导演包/封面历史相关：`/api/projects/:id/films`、`/packs`、`/cover/generate`、`/cut/export`、`/cut/confirm`、`/pack/confirm`、`/cover-history[/:hid/restore]` |
+| 阶段/文档 | `PUT /api/projects/:id/topic|outline`、`PUT /api/projects/:id/meta`、`PUT /api/projects/:id/outline-episodes`、`PUT/DELETE /api/outline-episodes/:projectId(/:number)`、`PUT /api/topic/:projectId`、`PUT /api/outline/:projectId`、`PUT /api/meta/:projectId`、`PUT /api/outline-episodes/:projectId`（兼容路由）、`PUT /api/projects/:id/episodes/reconcile`、`POST /api/projects/:id/script/confirm`、`POST /api/projects/:id/stage-status`、`GET/PUT/DELETE` `/api/episodes`、`GET /api/scenes` 不存在；场景读取走 `GET /api/projects/:id/scenes`，写操作为 `POST /api/scenes`、`PUT/DELETE /api/scenes/:id`。契约读取为 `GET /api/stage-contracts/:projectId`，写入为 `PUT /api/stage-contracts/:projectId/:stage` |
+| 资产 | `GET /api/projects/:id/assets`、`GET/PUT/POST/DELETE /api/assets(/:id)`、`POST /api/projects/:id/assets/lock|unlock`、`POST /api/projects/:id/assets/generate-all-images`、`POST /api/assets/:id/duplicate|generate-image|bind-voice|generate-audio|image-history/:hid/restore`、`GET /api/assets/:id/image-history|profile-history` |
+| 分镜 | `GET /api/projects/:id/shots`、`GET /api/projects/:id/episodes/:eid/shots`、`POST /api/shots`、`PUT/DELETE /api/shots/:id`、`GET /api/shots/:id/setup`、`POST /api/shots/merge`、`POST /api/shots/:id/history/:kind/:hid/restore`、`POST /api/projects/:id/board/confirm`、`POST /api/projects/:id/shots/generate` |
+| Agent | `GET /api/agents/skills`、`GET/POST /api/agents/sessions`、`POST /api/agents/sessions/:id/rename`、`DELETE /api/agents/sessions/:id`、`GET /api/agents/sessions/:id/messages`、`POST /api/agents/:sessionId/chat`、`POST /api/agents/generate`、`GET /api/agents/records` |
+| 提案 | `GET /api/proposals`、`GET /api/proposals/:id`、`POST /api/proposals/:id/apply`、`POST /api/proposals/:id/reject` |
+| 任务 | `GET/POST /api/tasks`、`GET /api/tasks/stats`、`POST /api/tasks/:id/cancel`、`GET /api/tasks/stream`（SSE） |
+| 批量 | `POST/GET /api/batches`、`GET /api/batches/:id`、`POST /api/batches/:id/cancel`、`GET /api/batches/:id/events`（SSE） |
+| 媒体/上传/兼容 | `GET /api/media/file`、`GET /api/media/*`、`POST /api/media/upload`、`POST /api/scripts/upload`、`POST /api/projects/:id/cover/generate`、`GET /api/actions`、`POST /api/actions/:name`（兼容桥，仅实现部分动作，其余返回 501） |
+
+### 5.2 SSE 事件
+
+- `GET /api/tasks/stream`：
+  - 任务签名变化时推送 `event: tasks`，数据为最近 100 条任务的 JSON 数组（即最新快照，前端据此更新列表）；
+  - 转发 `progressBus` 的进度通道（如成片导出 `film_progress`、导演包导出 `pack_progress`）。
+- `GET /api/batches/:id/events`：批量快照（snapshot）、逐项进度（item）、取消/结束（cancel/done）等事件；断线重连后可用 `GET /api/batches/:id` 恢复状态。
+
+## 6. 数据兼容与开发约束
+
+1. **不要随意改动桌面端 schema**：服务端动态读取 `dm_*` 表与列；新增/删除字段需与桌面端行为一致，避免破坏桌面端。写操作通过 `pickFields`/`updateRow` 限定到真实列。
+2. **不写明文密钥到日志/返回值**：`publicConfig()` 只输出 `hasApiKey`/提示；新增配置项遵循同样脱敏约定。
+3. **工作区与项目目录安全**：新增媒体读写必须走 `mediaRoots`/`safeMediaPath`；不要直接拼接用户输入路径。新增本地系统能力（browse/open-dir）需评估风险。
+4. **平台库写前备份**：新增对 `prompt_master.db` 的写入需保留 `backup()` 调用与事务性写入。
+5. **阶段/技能同步**：`web/src/common/stages.js` 的 `PIPELINE_STAGES`、`STAGE_QUICK_PROMPTS`、`STAGE_SKILL` 与后端 `project-manager.js`/`agent.js` 的键保持一致；新增技能需同时补齐服务端 `SKILLS`、前端快捷指令（如需）与回调/节点动作处理。
+6. **队列/批量属于进程内状态**：修改执行逻辑时保持 `dm_tasks` 状态流转与 `recoverTasks` 语义；批量取消需终止未执行子任务。
+7. **降级行为可观测**：外部调用失败时保留降级结果（如 SVG/HTML）或返回明确错误，并把原因写入任务详情/消息元数据，前端才能提示。
+
+## 7. 常见二次开发
+
+### 7.1 新增一个 Agent 技能
+
+1. `server/src/agent.js` 的 `SKILLS` 增加 `S(key, name, stage, kind, nodeAction, desc, expectedKeys)`。
+2. 如有对应快捷入口：在 `web/src/common/stages.js` 的 `STAGE_QUICK_PROMPTS` / `assetQuickPrompts` 中增加条目（`skillKey`、`text`、可选 `nodeAction`/`when`）。
+3. 在 `server/src/actions.js` 的提案合并逻辑中处理其 `expectedKeys` 对应 payload 的落库（参考 topic/outline/script/assets/shots/updates/asset_updates 的现有分支）。
+4. 在 `server/src/providers.js` 的 `localGenerate(skillKey, …)` 中增加本地模板草稿（若需要离线可用）。
+5. 在 Web 端 `StageAgentDock.vue` 的节点动作/结果处理中补充展示或回写逻辑（如新增 `nodeAction`）。
+6. 用真实项目或克隆项目验证：发起会话 → 生成提案 → 预览 → 采用 → 检查落库结果。
+
+### 7.2 新增一种媒体任务（`kind`）
+
+1. `server/src/queue.js`：在 `enqueueTask` 的 `labels` 中加标签；在 `execute(task, params)` 中实现分支；必要时更新 `params` 结构与任务记录。
+2. 如批量执行：在 `batch-runner.js` 的 `startBatch` 校验与 `run*Batch` 中接入；前端 `common/batchClient.js`/`BatchProgressDialog.vue` 增加对应 UI 入口。
+3. 在 `web/src/api/client.js` 或 store 中提供提交方法；用 SSE 进度（`events.js`）反馈。
+4. 注意失败与降级路径，并确保任务状态在取消/重启时正确收尾。
+5. 更新 [功能说明](FEATURES.md) 的任务表格。
+
+### 7.3 接入新的服务商/工作流
+
+- 优先复用 `platform-settings.js` 的 provider 结构（`kind`: `comfyui`/`tela` 或 LLM 兼容类型），在 `providerPresets.js` 增加预设，在后端测试/模型列表分支中支持其鉴权与探测方式。
+- ComfyUI 工作流通过「系统设置 → 对应服务 → 导入工作流」导入 API 格式 JSON，并在 `WorkflowEditor.vue` 中暴露 prompt/negative/seed/cfg/width/height 等参数；`parseWorkflowApiJson` 负责识别暴露参数。
+- Tela 服务商表单字段与默认值见 `TelaProviderFields.vue` 与 `platform-settings.js` 的 `ensureTelaRunning`/`testProvider`。
+
+## 8. 验证与测试
+
+仓库当前**没有正式的自动化测试套件与 CI**；本地验收按下述清单执行（`web-director/tools/` 为开发期本地诊断脚本与截图，已被 `.gitignore` 排除，不随仓库发布）：
+
+```powershell
+# 1. 前端构建必须通过（当前实测 Vite 构建成功）
+cd web-director
+npm run build
+
+# 2. 后端语法检查
+node --check server/src/index.js
+node --check server/src/queue.js
+# …或逐个检查 server/src/*.js
+
+# 3. 冒烟测试（建议使用数据库副本/临时工作区，避免改动真实项目数据）
+$env:DIRECTOR_WORKSPACE = '<已有 studio.sqlite schema 的工作区或副本>'
+$env:DIRECTOR_WEB_PORT = '3105'
+$env:DIRECTOR_PLATFORM_SETTINGS_DB = '<临时不存在的 db 路径>'
+npm start
+# 另开终端：
+Invoke-RestMethod http://127.0.0.1:3105/api/health
+Invoke-RestMethod http://127.0.0.1:3105/api/projects
+Invoke-RestMethod http://127.0.0.1:3105/api/agents/skills
+Invoke-RestMethod http://127.0.0.1:3105/api/config      # 确认无明文密钥
+Invoke-WebRequest http://127.0.0.1:3105/ -UseBasicParsing # 确认返回 SPA 首页
+```
+
+手工回归重点：
+
+- 工作台：新建三种模式、导入导出 `.dmproj`、复制、删除、封面/置顶。
+- 阶段：逐阶段保存 → 确认 → 下一阶段 → 取消确认；从剧本模式下的检查/自动修改快捷指令。
+- Agent：本地模板（无密钥）与 LLM 两种引擎；提案采用/拒绝；断网或错误 Key 时回退与告警。
+- 资产：出图（ComfyUI 在线/离线降级）、锁定后跳过、图片/设定历史恢复、角色音色绑定与音频生成。
+- 分镜：提示词历史、加镜/合并/删除、批量提示词与视频（含取消）。
+- 成片：无 ffmpeg 的离线播放器、ffmpeg 可用时的 MP4 导出与导出记录。
+- 重启：运行任务重启后应标记 `failed: 服务重启中断`，队列不永久卡死。
+
+## 9. 日志与排障
+
+| 现象 | 排查 |
+| --- | --- |
+| 启动报 `Cannot find module` 或端口占用 | 重新 `npm run install:all`；确认 3000/3105 端口未占用（`director-service.bat status` / `Get-NetTCPConnection`） |
+| `GET /api/projects` 报 `no such table` | 工作区未指向已初始化 `studio.sqlite`；设置 `DIRECTOR_WORKSPACE`（当前版本不建表） |
+| `Cannot find module 'node:sqlite'` | Node 版本过低，升级到 ≥ 22.5 |
+| Agent 测试连接成功但对话失败 | 检查 Base URL（是否缺少 `/v1`）、模型名、超时；查看服务端日志与消息轮次告警；LLM 失败会自动回退本地模板 |
+| 出图变成 SVG 资产卡 | ComfyUI 未启动/无默认图片服务商/工作流执行失败；任务详情会记录原因 |
+| 生视频报 H3 Provider 未配置 | 设置 H3 API 或配置 Tela / ComfyUI 视频服务商；检查默认服务商与 `choiceId` |
+| 成片导出为 HTML 播放器 | ffmpeg 不可用或未配置正确路径；安装 ffmpeg 并在设置中填写 `ffmpeg.path` |
+| 批量任务无进度 | SSE 被代理缓冲/断开；确认 `GET /api/batches/:id` 状态与浏览器网络面板 |
+| 密钥进入待提交变更 | 立即确认 `git diff --cached`，`config.json` 已在 `.gitignore`；若已提交需轮换密钥并从历史移除 |
+
+日志位置：服务直接运行时输出到终端；`start-server.ps1` 写 `web-director/server.log` / `server.err.log`；`director-service.bat` 写 `web-director/service-<PORT>.log` / `.err.log`。
+
+## 10. Git 工作流与贡献规范
+
+- 默认分支：`main`；远程：`origin` → <https://github.com/zjc99999/Director>（Windows 本机通过 SSH key 访问）。
+- 提交前检查：
+
+  ```powershell
+  git status --short
+  git diff --cached --stat
+  git grep -nE "sk-[A-Za-z0-9]{16,}|apiKey\"\s*:\s*\"[^\"]+" -- . ':!docs/archive/**'   # 确认无密钥泄漏
+  ```
+
+- 提交信息采用 Conventional Commits 风格，例如：
+  - `feat(agent): 支持新的分镜提示词技能`
+  - `fix(queue): 取消任务后正确释放子任务`
+  - `docs: 补充系统设置与批量任务说明`
+  - `chore: 更新依赖与忽略规则`
+- 一次提交只解决一个主题；前端改动附构建/页面验证结果，后端改动附冒烟接口结果与数据库副本验证说明。
+- 不提交 `web-director/config.json`、`node_modules/`、`web/dist/`、日志、工作区数据、`tools/` 与逆向分析产物。
+- 若后续引入测试框架，建议：后端用 Node 内置 `node:test` 针对 `project-manager`/`asset-manager`/`board-manager` 与主要 API 做集成测试（临时 SQLite + schema fixture）；前端用 Vitest + Vue Test Utils；CI 至少执行构建与测试。

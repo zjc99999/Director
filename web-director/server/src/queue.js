@@ -1,0 +1,380 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { all, get, run, now, uid, updateRow, insertRow, parseJson, safeMediaPath, resolveMediaRoot } from './db.js';
+import { loadStudio, createTask } from './actions.js';
+import { saveAsset } from './asset-manager.js';
+import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities } from './media.js';
+import { resolveActive, getPlatformSettings, listAudioChoices } from './platform-settings.js';
+
+const pending = [];
+const cancelled = new Set();
+let active = false;
+
+/** Reset interrupted tasks on startup so the queue never appears permanently stuck. */
+export function recoverTasks() {
+  run(`UPDATE dm_tasks SET status='failed', error='服务重启中断', finished_at=? WHERE status='running'`, [now()]);
+}
+
+export function queueStats() {
+  const rows = all('SELECT status, COUNT(*) AS n FROM dm_tasks GROUP BY status');
+  return Object.fromEntries(rows.map(r => [r.status, r.n]));
+}
+
+function setTask(id, fields) { return updateRow('dm_tasks', id, fields); }
+function isCancelled(id) { return cancelled.has(id); }
+
+/** Exact spoken line for a shot, from dialogue or from the H3 overall_soundscape section. */
+function extractSpokenText(shot, prompt) {
+  const stripSpeaker = (s) => {
+    let t = String(s || '').trim().replace(/^(?:旁白|对白)[：:]\s*/, '');
+    const sp = t.match(/^[^：:。！？\n]{1,24}[：:]\s*(.+)$/);
+    if (sp) t = sp[1].trim();
+    return t.split(/(?:音色|声场|禁止|空间感|语速|【)/)[0].trim();
+  };
+  const raw = String(shot.dialogue || '').trim();
+  if (raw) return stripSpeaker(raw);
+  const m = String(prompt || '').match(/(?:对白|台词)(?:（[^）]*）|\([^)]*\))?[：:]\s*([^【\n]+)/);
+  return m ? stripSpeaker(m[1]) : '';
+}
+
+/** Synthesize the exact shot dialogue with the bound character's voice notes; cached on disk. */
+async function synthesizeDialogueAudio(shot, spokenText, voiceNotes, projectId, onProgress) {
+  const text = String(spokenText || '').trim().slice(0, 600);
+  if (!text || !listAudioChoices().choices.length) return '';
+  const key = crypto.createHash('sha1').update(`${text}\n${voiceNotes || ''}`).digest('hex');
+  const dir = path.join(resolveMediaRoot(projectId), 'media', 'generated');
+  const cached = ['wav', 'flac', 'mp3', 'm4a', 'ogg']
+    .map(ext => path.join(dir, `dialogue_${key}.${ext}`)).find(f => fs.existsSync(f));
+  if (cached) return cached;
+  try {
+    onProgress?.('正在用角色音色合成镜头对白（Qwen3-TTS）…');
+    const gen = await comfyGenerateAudio(text, { instruct: voiceNotes || '', projectId });
+    const src = safeMediaPath(gen.path, projectId);
+    if (!src || !fs.existsSync(src)) return '';
+    const ext = path.extname(src) || '.wav';
+    const dst = path.join(dir, `dialogue_${key}${ext}`);
+    fs.copyFileSync(src, dst);
+    return dst;
+  } catch (e) {
+    onProgress?.(`对白 TTS 暂不可用（${String(e.message || e).slice(0, 120)}），改用视频模型生成音频`);
+    return '';
+  }
+}
+
+/** Enqueue a media/production task; handler runs asynchronously in order. */
+export function enqueueTask(input = {}) {
+  const kind = String(input.kind || 'storyboard');
+  const labels = {
+    storyboard: '生成离线分镜与播放器',
+    asset_image: '生成资产参考图',
+    asset_audio: '生成资产音频/角色音色',
+    shot_video: '生成镜头视频',
+    episode_export: '合成成片导出',
+  };
+  let projectId = input.project_id || '';
+  if (!projectId && input.episode_id) {
+    projectId = get('SELECT project_id FROM dm_episodes WHERE id=?', [input.episode_id])?.project_id || '';
+  }
+  if (!projectId && input.shot_id) {
+    projectId = get('SELECT e.project_id FROM dm_shots s JOIN dm_episodes e ON e.id=s.episode_id WHERE s.id=?', [input.shot_id])?.project_id || '';
+  }
+  const task = createTask({
+    kind,
+    action: `media.${kind}`,
+    action_name: labels[kind] || kind,
+    project_id: projectId,
+    episode_id: input.episode_id || '',
+    asset_id: input.asset_id || '',
+    shot_id: input.shot_id || '',
+    params: input.params || {},
+    detail: `排队中${pending.length ? `（前面还有 ${pending.length} 个任务）` : ''}`,
+  });
+  cancelled.delete(task.id);
+  pending.push(task.id);
+  void drain();
+  return task;
+}
+
+export function cancelTask(id) {
+  const row = get('SELECT * FROM dm_tasks WHERE id=?', [id]);
+  if (!row) return null;
+  cancelled.add(id);
+  if (row.status === 'queued') setTask(id, { status: 'cancelled', detail: '已取消', finished_at: now() });
+  return get('SELECT * FROM dm_tasks WHERE id=?', [id]);
+}
+
+async function drain() {
+  if (active) return;
+  active = true;
+  try {
+    while (pending.length) {
+      const id = pending.shift();
+      if (isCancelled(id)) continue;
+      const task = get('SELECT * FROM dm_tasks WHERE id=?', [id]);
+      if (!task || task.status !== 'queued') continue;
+      setTask(id, { status: 'running', detail: '执行中…', finished_at: 0 });
+      try {
+        const params = parseJson(task.params_json, {});
+        const result = await execute(task, params);
+        if (isCancelled(id)) setTask(id, { status: 'cancelled', detail: '已取消', finished_at: now() });
+        else setTask(id, { status: 'completed', detail: result.detail || '完成', finished_at: now() });
+      } catch (e) {
+        setTask(id, {
+          status: isCancelled(id) ? 'cancelled' : 'failed',
+          error: String(e.message || e).slice(-800),
+          detail: isCancelled(id) ? '已取消' : '执行失败',
+          finished_at: now(),
+        });
+      } finally { cancelled.delete(id); }
+    }
+  } finally { active = false; }
+}
+
+async function execute(task, params) {
+  const studio = loadStudio(task.project_id || undefined);
+  if (!studio || !studio.project) throw new Error('项目不存在');
+  const check = () => { if (isCancelled(task.id)) throw new Error('任务已取消'); };
+
+  switch (task.kind) {
+    case 'storyboard': {
+      if (!studio.shots.length) throw new Error('项目尚无分镜，请先生成分镜');
+      const out = generateStoryboard(studio, { projectId: studio.project.id });
+      return { detail: `已生成 ${out.files.length} 张分镜 SVG + 离线时间轴播放器（${out.player}）`, output: out };
+    }
+    case 'asset_image': {
+      const asset = (studio.assets || []).find(a => a.id === task.asset_id);
+      if (!asset) throw new Error('资产不存在');
+      if (asset.locked && !params.force) throw new Error('资产已锁定，请先解锁再重新生成');
+      const prompt = params.prompt || asset.image_prompt || asset.description || `${asset.type} ${asset.name}`;
+      let imagePath, backend, warning = '';
+      try {
+        const cap = await probeMediaCapabilities();
+        if (!cap.comfyui.online) throw new Error('ComfyUI 离线');
+        const generated = await comfyGenerateImage(prompt, { projectId: studio.project.id, isCancelled: check });
+        imagePath = generated.path; backend = 'comfyui';
+      } catch (e) {
+        imagePath = generateAssetCard(asset); backend = 'offline-svg';
+        warning = String(e.message || e).slice(0, 300);
+      }
+      // 统一走 saveAsset，保证 image_rev / dm_asset_image_history / 历史版本回滚与原版一致
+      saveAsset({ id: asset.id, project_id: asset.project_id, image_path: imagePath, image_prompt: params.prompt || asset.image_prompt, providerName: backend });
+      return {
+        detail: `已生成资产参考图（${backend}）：${imagePath}${warning ? ' · 降级原因：' + warning : ''}`,
+        output: { path: imagePath, backend, warning },
+      };
+    }
+    case 'asset_audio': {
+      const asset = (studio.assets || []).find(a => a.id === task.asset_id);
+      if (!asset) throw new Error('资产不存在');
+      const extra = { ...(asset.extra || {}), ...(asset.attrs || {}) };
+      // 对齐原版 AudioGenDialog：text = 朗读文本/正向提示词；instruct = 音色设计说明
+      const text = String(params.text || params.voicePrompt || extra.voicePrompt || extra.voiceNotes || asset.description || asset.name || '').trim();
+      const instruct = String(params.instruct ?? params.workflowValues?.instruct ?? extra.voiceNotes ?? extra.voicePrompt ?? '').trim();
+      const generated = await comfyGenerateAudio(text, {
+        instruct, workflowValues: params.workflowValues, choiceId: params.audioProviderId,
+        negativePrompt: params.negativePrompt, seed: params.seed, projectId: studio.project.id, isCancelled: check,
+      });
+      const path = generated.path;
+      const ownerId = params.characterId || (asset.type === 'character' ? asset.id : '');
+      const voiceName = String(params.name || '').trim() || (ownerId && asset.type === 'character' ? `${asset.name}的音色` : asset.name);
+      const common = { voicePath: path, voicePrompt: text, voiceNotes: instruct };
+      if (asset.type === 'character') {
+        saveAsset({ id: asset.id, project_id: asset.project_id,
+          attrs: { ...common, voiceName }, extra: { ...(asset.extra || {}), ...common, voiceName },
+          providerName: 'comfyui-audio' });
+      } else {
+        saveAsset({ id: asset.id, project_id: asset.project_id, image_path: path, image_prompt: text,
+          attrs: { ...common }, extra: { ...(asset.extra || {}), ...common },
+          providerName: 'comfyui-audio' });
+      }
+      // 对齐原版「已生成音色，并放入音频页」+ bindCharacterVoiceFromAudio：音频库同步一条 type=audio 资产
+      const rows = all('SELECT * FROM dm_assets WHERE project_id=? AND type=?', [asset.project_id, 'audio']);
+      let voice = ownerId ? rows.find(r => parseJson(r.extra)?.voiceOf === ownerId) : null;
+      if (!voice) voice = rows.find(r => r.name === voiceName) || null;
+      const voiceId = voice?.id || uid('ast');
+      const voiceExtra = { ...(voice ? parseJson(voice.extra) : {}), ...common, voiceOf: ownerId || '', voiceProvider: 'comfyui-audio' };
+      saveAsset({ id: voiceId, project_id: asset.project_id,
+        type: 'audio', name: voiceName, image_path: path, image_prompt: text,
+        attrs: voiceExtra, extra: voiceExtra, providerName: 'comfyui-audio' });
+      if (ownerId) {
+        // 解除该角色此前绑定的旧音频（原版 applyVoiceResult 的 voiceOf 清理逻辑）
+        for (const r of rows) {
+          if (r.id !== voiceId) {
+            const e = parseJson(r.extra);
+            if (e?.voiceOf === ownerId) saveAsset({ id: r.id, extra: { ...e, voiceOf: '' } });
+          }
+        }
+      }
+      return { detail: `已生成音频/音色：${generated.path}`, output: { path: generated.path, prompt_id: generated.prompt_id, assetId: voiceId } };
+    }
+    case 'shot_video': {
+      const shot = (studio.shots || []).find(s => s.id === task.shot_id);
+      if (!shot) throw new Error('镜头不存在');
+      const promptObj = typeof shot.prompt === 'object' && shot.prompt ? shot.prompt : null;
+      let h3Prompt = '';
+      try { h3Prompt = String((promptObj?.h3?.prompt) || JSON.parse(promptObj?.h3 || '{}').prompt || JSON.parse(shot.prompt_detail?.h3 || '{}').prompt || ''); } catch {}
+      const prompt = params.prompt || h3Prompt || promptObj?.prompt || shot.prompt_detail?.prompt
+        || (typeof shot.prompt === 'string' ? shot.prompt : '') || shot.visual || '';
+      // 按分镜绑定的角色/场景/道具资产收集参考图与音色，确保剧情连贯、人物场景一致且有声
+      const assetById = new Map((studio.assets || []).map(a => [a.id, a]));
+      const refAssets = [];
+      const seenRef = new Set();
+      for (const id of [shot.scene_asset_id, ...(shot.character_ids || []), ...(shot.prop_ids || [])]) {
+        const a = assetById.get(id);
+        if (!a?.image_path || seenRef.has(a.id)) continue;
+        seenRef.add(a.id);
+        refAssets.push(a);
+      }
+      const absOf = (p) => p ? (safeMediaPath(p, studio.project?.id) || (/^[A-Za-z]:[\\/]|^\//.test(p) ? p : '')) : '';
+      const refImages = refAssets.map(a => absOf(a.image_path)).filter(Boolean);
+      for (const extra of [shot.start_image, shot.end_image]) {
+        const abs = absOf(extra);
+        if (abs && !refImages.includes(abs)) refImages.push(abs);
+      }
+      const setup = { ...(shot.setup || {}), soundscape: shot.setup?.soundscape || shot.soundscape, voiceNames: shot.setup?.voiceNames || shot.voiceNames || shot.voice_names };
+      const extra = parseJson(shot.extra, {});
+      let audioFile = '';
+      for (const aid of (extra.audio_ids || [])) {
+        const a = assetById.get(aid);
+        const abs = absOf(a?.image_path || a?.extra?.voicePath || '');
+        if (abs) { audioFile = abs; break; }
+      }
+      const refManifest = refAssets.length
+        ? '参考图身份锁定：' + refAssets.map((a, i) => `<Picture ${i + 1}> = ${a.type === 'character' ? '角色' : a.type === 'scene' ? '场景' : '道具'}「${a.name}」${a.extra?.identityLock || a.description ? '，' + String(a.extra?.identityLock || a.description).slice(0, 120) : ''}`).join('；') + '。'
+        : '';
+      const soundscapeLine = [setup.soundscape ? `声景：${setup.soundscape}` : '', shot.dialogue ? `对白：${shot.dialogue}` : ''].filter(Boolean).join('\n');
+      const fullPrompt = [refManifest, prompt, soundscapeLine].filter(Boolean).join('\n');
+      let active = resolveActive('video');
+      // 尊重镜头自身的视频服务选择（原版 dm_shot_setup.videoGen.choiceId）
+      const choiceId = String(params.choiceId || '');
+      if (choiceId) {
+        const sec = getPlatformSettings().sections?.video || {};
+        if (choiceId.startsWith('comfywf:')) {
+          const wf = (sec.workflows || []).find(w => w.id === choiceId.slice(8));
+          if (wf) active = { provider: (sec.providers || []).find(p => p.id === wf.providerId) || active?.provider, workflow: wf, defaultId: choiceId };
+        } else {
+          const p = (sec.providers || []).find(x => x.id === choiceId);
+          if (p) {
+            const wf = p.kind === 'comfyui'
+              ? ((sec.workflows || []).find(w => w.providerId === p.id) || (sec.workflows || [])[0] || null)
+              : null;
+            active = { provider: p, workflow: wf, defaultId: choiceId };
+          }
+        }
+      }
+      // 显式指定引擎时，回退到该类型的默认 provider（而非沿用另一种引擎的默认项）
+      if ((params.engine === 'comfyui' && active?.provider?.kind !== 'comfyui')
+          || (params.engine === 'tela' && active?.provider?.kind !== 'tela')) {
+        const sec = getPlatformSettings().sections?.video || {};
+        const p = (sec.providers || []).find(x => x.kind === params.engine);
+        if (p) {
+          const wf = p.kind === 'comfyui'
+            ? ((sec.workflows || []).find(w => w.providerId === p.id) || (sec.workflows || [])[0] || null)
+            : null;
+          active = { provider: p, workflow: wf, defaultId: p.id };
+        }
+      }
+      const duration = Number(params.seconds || shot.duration_sec || 5);
+      const useTela = params.engine === 'tela' || (!params.engine && active?.provider?.kind === 'tela');
+      const useComfy = params.engine === 'comfyui' || (!params.engine && (active?.provider?.kind === 'comfyui' || active?.workflow));
+      // 注意：角色音色样本（voicePrompt 试听句）不能直接作为 --audio 音轨，
+      // 否则 Tela 会把试听句当成整段配乐，导致本镜对白缺失/不全。
+      // 本镜对白改为用该角色音色合成 TTS，再与原视频环境声混音。
+      const spokenText = extractSpokenText(shot, prompt);
+      const voiceAsset = (studio.assets || []).find(a => a.type === 'audio'
+        && ((setup.voiceNames || []).some(n => a.name.includes(String(n)))
+          || (setup.refAudioIds || []).includes(a.id)));
+      const voiceNotes = String(voiceAsset?.attrs?.voiceNotes || voiceAsset?.extra?.voiceNotes || '').trim();
+      let dialogueAudio = '';
+      if (spokenText && (useTela || useComfy)) {
+        dialogueAudio = await synthesizeDialogueAudio(shot, spokenText, voiceNotes, studio.project.id,
+          msg => setTask(task.id, { detail: msg }));
+        check();
+      }
+      let result, call;
+      if (useTela) {
+        const provider = active?.provider || {};
+        setTask(task.id, { detail: `Tela 引擎渲染镜头 ${shot.number}（本地模型首次加载需数分钟）…` });
+        result = await telaGenerateVideo(fullPrompt, {
+          provider, duration, shotId: shot.id,
+          size: params.size, frames: params.frames, projectId: studio.project.id, isCancelled: check,
+          // 有对白 TTS 时保留 --audio generate 的环境声，渲染后再混入精确对白
+          refImages, audioFile: dialogueAudio ? undefined : (audioFile || undefined),
+          firstFrame: absOf(shot.start_image) || undefined, lastFrame: absOf(shot.end_image) || undefined,
+          onProgress: msg => setTask(task.id, { detail: msg }),
+        });
+        call = {
+          job_id: '', provider_id: provider.id || 'tela', provider_kind: 'tela',
+          provider_name: 'Tela 引擎', model: result.checkpoint, remote_id: '',
+          resolution: result.size, ratio: '16:9',
+        };
+      } else if (useComfy) {
+        const provider = active?.provider || {};
+        setTask(task.id, { detail: `ComfyUI 视频工作流「${active?.workflow?.name || provider.name || '默认'}」渲染镜头 ${shot.number}…` });
+        result = await comfyGenerateVideo(fullPrompt, {
+          provider, active, workflowValues: params.workflowValues,
+          duration, shotId: shot.id, seed: params.seed,
+          projectId: studio.project.id, isCancelled: check,
+          onProgress: msg => setTask(task.id, { detail: msg }),
+        });
+        call = {
+          job_id: result.prompt_id, provider_id: provider.id || 'comfyui', provider_kind: 'comfyui',
+          provider_name: provider.name || active?.workflow?.name || 'ComfyUI', model: active?.workflow?.name || '', remote_id: result.prompt_id,
+          resolution: '工作流', ratio: '16:9',
+        };
+      } else {
+        const cap = await probeMediaCapabilities();
+        if (!cap.h3.configured) throw new Error(`H3 视频 Provider 未配置（当前平台默认视频服务：${active?.provider?.name || '未设置'}，类型 ${active?.provider?.kind || '-'}；如需 WebGUI 直出视频，可在设置→视频服务切换到本机 Tela，或填写 H3 Base URL 与 API Key）`);
+        result = await h3GenerateVideo(prompt, {
+          duration, firstFrame: params.firstFrame || undefined, projectId: studio.project.id, isCancelled: check,
+        });
+        call = {
+          job_id: result.task_id, provider_id: 'h3', provider_kind: 'h3',
+          provider_name: 'MiniMax H3', model: '', remote_id: result.task_id,
+          resolution: '1080P', ratio: '16:9',
+        };
+      }
+      check(); // 渲染过程中若被取消，不要再把成片写入分镜与调用记录
+      if (dialogueAudio) {
+        const videoAbs = absOf(result.path);
+        if (videoAbs) {
+          setTask(task.id, { detail: `正在混入镜头对白（${spokenText.slice(0, 24)}…）` });
+          await mixAudioIntoVideo(videoAbs, dialogueAudio, { duration });
+        }
+      }
+      const callId = uid('vc');
+      insertRow('dm_video_calls', {
+        id: callId, project_id: studio.project.id, episode_id: shot.episode_id, shot_id: shot.id,
+        shot_number: shot.number, job_id: call.job_id, provider_id: call.provider_id, provider_kind: call.provider_kind,
+        provider_name: call.provider_name, model: call.model, mode: shot.mode || 't2v', seconds: duration,
+        resolution: call.resolution, ratio: call.ratio, remote_id: call.remote_id, status: 'completed',
+        file_refs: JSON.stringify([result.path]), video_path: result.path, video_url: '', dest_path: '',
+        created_at: now(), submitted_at: now(), finished_at: now(),
+      });
+      run(`UPDATE dm_shots SET extra=? WHERE id=?`, [JSON.stringify({ ...parseJson(shot.extra, {}), video_path: result.path }), shot.id]);
+      const meta = call.provider_kind === 'tela' ? `（${result.size} · ${result.frames}帧 · ${result.seconds}s）` : '';
+      return { detail: `镜头 ${shot.number} 视频生成完成${meta}：${result.path}`, output: result };
+    }
+    case 'episode_export': {
+      const cap = await probeMediaCapabilities();
+      if (cap.ffmpeg.available) {
+        const ids = Array.isArray(params.shot_ids) ? params.shot_ids.filter(Boolean) : [];
+        const wanted = new Set(ids);
+        const shots = ids.length
+          ? (studio.shots || []).filter(s => wanted.has(s.id))
+          : (params.episode_id ? (studio.shots || []).filter(s => s.episode_id === params.episode_id) : (studio.shots || []));
+        const scoped = { ...studio, shots };
+        const out = await ffmpegAssemble(scoped, {
+          name: params.name, projectId: studio.project.id, taskId: task.id,
+          isCancelled: () => isCancelled(task.id),
+        });
+        return { detail: `ffmpeg 已合成 MP4：${out.path}`, output: out };
+      }
+      const out = generateStoryboard({ ...studio, shots: (studio.shots || []).filter(s => !params.episode_id || s.episode_id === params.episode_id) }, { projectId: studio.project.id });
+      return { detail: `ffmpeg 不可用，已生成离线 HTML 成片播放器（可播放/朗读对白）：${out.player}`, output: { fallback: true, ...out } };
+    }
+    default:
+      throw new Error(`未知任务类型：${task.kind}`);
+  }
+}

@@ -1,0 +1,831 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { WORKSPACE, resolveMediaRoot, safeMediaPath } from './db.js';
+import { getConfig } from './config.js';
+import { resolveActive, getWorkflowFile, getPlatformSettings, listAudioChoices } from './platform-settings.js';
+import { emitProgress } from './events.js';
+
+const execFileAsync = promisify(execFile);
+const MEDIA_ROOT = path.join(WORKSPACE, 'media');
+function mediaRootFor(projectId = '') { return path.join(resolveMediaRoot(projectId), 'media'); }
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
+}
+
+function wrap(text, max = 46, maxLines = 4) {
+  const out = [];
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    let line = rawLine;
+    while (line.length > max && out.length < maxLines) { out.push(line.slice(0, max)); line = line.slice(max); }
+    if (line && out.length < maxLines) out.push(line);
+  }
+  return out;
+}
+
+function svgTextLines(lines, x, y, size, fill, lineHeight = 1.5) {
+  return lines.map((t, i) => `<text x="${x}" y="${y + i * size * lineHeight}" font-size="${size}" fill="${fill}">${esc(t)}</text>`).join('');
+}
+
+function ensureDir(dir) { fs.mkdirSync(dir, { recursive: true }); return dir; }
+function relPath(abs, projectId = '') { return path.relative(mediaRootFor(projectId), abs).replace(/\\/g, '/'); }
+function mediaUrl(rel) { return '/api/media/' + String(rel || '').replace(/^\/?media\//, ''); }
+function safeId(id) { return String(id || 'item').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'item'; }
+
+export function renderShotSvg(shot, index, project = {}) {
+  const visual = wrap(shot.visual || shot.prompt || '（无画面描述）', 42, 5);
+  const dialogue = wrap(shot.dialogue || '', 46, 3);
+  const prompt = wrap(String(shot.prompt || '').replace(/\s+/g, ' '), 58, 2);
+  const dur = Number(shot.duration_sec || 3);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1626"/><stop offset="60%" stop-color="#15243a"/><stop offset="100%" stop-color="#1d2b3f"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e8c98a"/><stop offset="100%" stop-color="#b98d4b"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bg)"/>
+  <rect x="40" y="40" width="1200" height="640" rx="18" fill="none" stroke="#e8c98a" stroke-opacity="0.45" stroke-width="2"/>
+  <rect x="40" y="40" width="1200" height="6" fill="url(#gold)"/>
+  <text x="76" y="108" font-family="sans-serif" font-size="30" font-weight="bold" fill="#e8c98a">SHOT ${String(index + 1).padStart(3, '0')}</text>
+  <text x="1204" y="108" text-anchor="end" font-family="sans-serif" font-size="24" fill="#9fb3cc">${dur}s · ${esc(shot.mode || 'r2v')} · ${esc(project.name || '导演大师')}</text>
+  <line x1="76" y1="132" x2="1204" y2="132" stroke="#e8c98a" stroke-opacity="0.25"/>
+  <text x="76" y="180" font-family="sans-serif" font-size="20" fill="#e8c98a" letter-spacing="2">画面 VISUAL</text>
+  <g font-family="sans-serif">${svgTextLines(visual, 76, 225, 30, '#f1f4f8', 1.55)}</g>
+  <rect x="76" y="420" width="1128" height="110" rx="10" fill="#0a1220" fill-opacity="0.7" stroke="#e8c98a" stroke-opacity="0.2"/>
+  <text x="96" y="454" font-family="sans-serif" font-size="18" fill="#e8c98a">对白 / 旁白</text>
+  <g font-family="sans-serif">${svgTextLines(dialogue.length ? dialogue : ['（无对白）'], 96, 488, 24, '#dbe6f2', 1.4)}</g>
+  <text x="76" y="590" font-family="sans-serif" font-size="16" fill="#7f95b2">PROMPT</text>
+  <g font-family="sans-serif">${svgTextLines(prompt, 76, 618, 16, '#7f95b2', 1.4)}</g>
+  <text x="1204" y="658" text-anchor="end" font-family="sans-serif" font-size="14" fill="#5f7694">Director Web Studio · 离线分镜预览</text>
+</svg>`;
+}
+
+export function renderAssetSvg(asset) {
+  const desc = wrap(asset.description || '', 26, 4);
+  const pr = wrap(asset.image_prompt || '', 28, 4);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#111c2e"/>
+  <rect x="20" y="20" width="472" height="472" rx="14" fill="none" stroke="#e8c98a" stroke-opacity="0.5" stroke-width="2"/>
+  <text x="44" y="74" font-family="sans-serif" font-size="22" fill="#e8c98a">${esc((asset.type || 'asset').toUpperCase())}</text>
+  <text x="44" y="130" font-family="sans-serif" font-size="32" font-weight="bold" fill="#f1f4f8">${esc(String(asset.name || '').slice(0, 14))}</text>
+  <g font-family="sans-serif">${svgTextLines(desc, 44, 180, 20, '#c6d5e6', 1.5)}</g>
+  <text x="44" y="310" font-family="sans-serif" font-size="16" fill="#e8c98a">参考图提示词</text>
+  <g font-family="sans-serif">${svgTextLines(pr, 44, 342, 17, '#8ea4c0', 1.45)}</g>
+</svg>`;
+}
+
+/** Generate offline SVG storyboard frames + a self-contained HTML timeline player. */
+export function generateStoryboard(studio, opts = {}) {
+  const project = studio.project || {};
+  const shots = studio.shots || [];
+  const projectId = project.id || opts.projectId || '';
+  const dir = ensureDir(path.join(mediaRootFor(projectId), 'storyboard', safeId(projectId)));
+  const files = [];
+  shots.forEach((s, i) => {
+    const name = `shot-${String(s.number || i + 1).padStart(3, '0')}.svg`;
+    fs.writeFileSync(path.join(dir, name), renderShotSvg(s, i, project), 'utf8');
+    files.push({ shot_id: s.id, number: s.number || i + 1, duration_sec: Number(s.duration_sec || 3), path: relPath(path.join(dir, name), projectId) });
+  });
+  const playerHtml = renderPlayerHtml(project, files, shots);
+  const playerPath = path.join(dir, 'player.html');
+  fs.writeFileSync(playerPath, playerHtml, 'utf8');
+  return { dir: relPath(dir, projectId), files, player: relPath(playerPath, projectId), playerUrl: mediaUrl(relPath(playerPath, projectId)) };
+}
+
+function renderPlayerHtml(project, files, shots) {
+  const frames = files.map((f, i) => ({
+    src: mediaUrl(f.path), duration: f.duration_sec,
+    number: f.number, dialogue: shots[i]?.dialogue || '', visual: shots[i]?.visual || '',
+  }));
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>${esc(project.name || '分镜预览')} · 离线播放器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080d16;color:#f1f4f8;font-family:system-ui,"Microsoft YaHei",sans-serif}
+.wrap{max-width:1280px;margin:auto;padding:20px}h1{color:#e8c98a;font-size:22px;margin:0 0 12px}
+.stage{position:relative;aspect-ratio:16/9;background:#111c2e;border:1px solid #e8c98a55;border-radius:12px;overflow:hidden}
+.stage img{width:100%;height:100%;object-fit:contain;display:none}.stage img.active{display:block}
+.bar{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+button{background:#e8c98a;color:#111c2e;border:0;border-radius:6px;padding:8px 18px;font-weight:600;cursor:pointer}
+button.alt{background:#20304a;color:#e8c98a}input[type=range]{flex:1;min-width:180px;accent-color:#e8c98a}
+.meta{color:#9fb3cc;font-size:13px;margin-top:10px;line-height:1.6}
+.timeline{display:flex;gap:4px;margin-top:12px;height:8px}.seg{background:#263954;border-radius:4px;cursor:pointer;flex:1}
+.seg.active{background:#e8c98a}
+</style></head><body><div class="wrap">
+<h1>${esc(project.name || '分镜预览')} · 离线时间轴播放器</h1>
+<div class="stage" id="stage">${frames.map((f, i) => `<img src="${f.src}" data-i="${i}" class="${i === 0 ? 'active' : ''}">`).join('')}</div>
+<div class="bar">
+<button id="play">▶ 播放</button><button class="alt" id="prev">上一镜</button><button class="alt" id="next">下一镜</button>
+<input type="range" id="seek" min="0" max="${Math.max(frames.length - 1, 0)}" value="0">
+<span id="counter" style="color:#e8c98a;font-size:14px">1 / ${frames.length}</span>
+<label style="color:#9fb3cc;font-size:13px"><input type="checkbox" id="tts"> 朗读对白</label>
+</div>
+<div class="timeline" id="timeline">${frames.map((f, i) => `<div class="seg ${i === 0 ? 'active' : ''}" data-i="${i}" title="镜 ${f.number} · ${f.duration}s"></div>`).join('')}</div>
+<div class="meta" id="meta"></div>
+</div><script>
+const frames=${JSON.stringify(frames)};let cur=0,timer=null;
+const imgs=[...document.querySelectorAll('#stage img')],segs=[...document.querySelectorAll('.seg')];
+const counter=document.getElementById('counter'),meta=document.getElementById('meta'),seek=document.getElementById('seek'),play=document.getElementById('play');
+function show(i){cur=Math.max(0,Math.min(frames.length-1,i));imgs.forEach((e,k)=>e.classList.toggle('active',k===cur));segs.forEach((e,k)=>e.classList.toggle('active',k===cur));seek.value=cur;counter.textContent=(cur+1)+' / '+frames.length;
+const f=frames[cur];meta.textContent='镜头 '+f.number+' · '+f.duration+'s'+(f.dialogue?' · 对白：'+f.dialogue:'');
+if(document.getElementById('tts').checked && f.dialogue && 'speechSynthesis' in window){speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(f.dialogue);u.lang='zh-CN';speechSynthesis.speak(u);}}
+function stop(){clearTimeout(timer);timer=null;play.textContent='▶ 播放';}
+function step(){if(cur>=frames.length-1){stop();return;}show(cur+1);timer=setTimeout(step,frames[cur].duration*1000);}
+play.onclick=()=>{if(timer){stop();return;}play.textContent='⏸ 暂停';if(cur>=frames.length-1)show(0);step();};
+document.getElementById('prev').onclick=()=>{stop();show(cur-1)};document.getElementById('next').onclick=()=>{stop();show(cur+1)};
+seek.oninput=e=>{stop();show(Number(e.target.value))};segs.forEach(s=>s.onclick=()=>{stop();show(Number(s.dataset.i))});
+show(0);
+</script></body></html>`;
+}
+
+export function generateAssetCard(asset) {
+  const projectId = asset.project_id || '';
+  const dir = ensureDir(path.join(mediaRootFor(projectId), 'assets'));
+  const name = `${safeId(asset.id)}.svg`;
+  const abs = path.join(dir, name);
+  fs.writeFileSync(abs, renderAssetSvg(asset), 'utf8');
+  return relPath(abs, projectId);
+}
+
+async function probeHost(url, timeout = 2500) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeout) });
+    return res.ok || res.status < 500;
+  } catch { return false; }
+}
+
+export async function probeMediaCapabilities() {
+  const cfg = getConfig();
+  const ps = getPlatformSettings();
+  const imageActive = ps.available ? resolveActive('image') : null;
+  const audioActive = ps.available ? resolveActive('audio') : null;
+  const videoActive = ps.available ? resolveActive('video') : null;
+  const base = (imageActive?.provider?.baseUrl || cfg.comfyui.baseUrl || '').replace(/\/+$/, '');
+  const comfy = base ? await probeHost(base + '/system_stats') : false;
+  let ffmpeg = false, ffmpegVersion = '';
+  try {
+    const { stdout } = await execFileAsync(cfg.ffmpeg.path || 'ffmpeg', ['-version'], { timeout: 3000 });
+    ffmpeg = true; ffmpegVersion = String(stdout).split('\n')[0];
+  } catch {}
+  return {
+    platformSettings: { available: ps.available, dbPath: ps.dbPath },
+    active: {
+      image: imageActive ? { provider: imageActive.provider?.name, kind: imageActive.provider?.kind, workflow: imageActive.workflow?.name } : null,
+      audio: audioActive ? { provider: audioActive.provider?.name, kind: audioActive.provider?.kind, workflow: audioActive.workflow?.name } : null,
+      video: videoActive ? { provider: videoActive.provider?.name, kind: videoActive.provider?.kind } : null,
+    },
+    comfyui: { configured: !!base, online: comfy, baseUrl: base },
+    h3: { configured: !!(cfg.h3.baseUrl && cfg.h3.apiKey) },
+    ffmpeg: { configured: !!cfg.ffmpeg.path, available: ffmpeg, version: ffmpegVersion },
+    offlineStoryboard: true,
+  };
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+/** ComfyUI /prompt -> /history/{id} -> /view download. */
+export async function comfyGenerateImage(prompt, opts = {}) {
+  const cfg = getConfig();
+  const active = resolveActive('image');
+  const base = (active?.provider?.baseUrl || cfg.comfyui.baseUrl || '').replace(/\/+$/, '');
+  if (!base) throw new Error('ComfyUI 未配置（在设置→图片服务中配置 ComfyUI 服务商）');
+  let workflow = opts.workflow;
+  if (!workflow && active?.workflow?.file) {
+    const doc = getWorkflowFile('image', active.workflow.file);
+    if (doc) {
+      workflow = JSON.parse(JSON.stringify(doc));
+      const seed = Math.floor(Math.random() * 2 ** 31);
+      for (const p of active.workflow.parameters || []) {
+        const node = workflow[p.nodeId];
+        if (!node?.inputs) continue;
+        if (p.promptRole === 'negative' || /negative/i.test(p.label || '')) node.inputs[p.inputKey] = opts.negativePrompt || '';
+        else if (p.auto || /^(prompt|text|positive)$/i.test(p.label || '')) node.inputs[p.inputKey] = prompt.slice(0, 3000);
+        else if (p.random || /seed/i.test(p.label || '')) node.inputs[p.inputKey] = opts.seed ?? seed;
+      }
+      // 兜底：工作流若未标注自动提示词，写入首个文本类输入
+      if (!Object.values(workflow).some(n => String(n?.inputs?.prompt || n?.inputs?.text || '').includes(prompt.slice(0, 20)))) {
+        for (const n of Object.values(workflow)) {
+          if (n?.inputs && typeof n.inputs.prompt === 'string') { n.inputs.prompt = prompt.slice(0, 3000); break; }
+        }
+      }
+    }
+  }
+  workflow = workflow || {
+    prompt: prompt.slice(0, 3000),
+    negative_prompt: '',
+    width: 1024, height: 1024, seed: Math.floor(Math.random() * 2 ** 31), steps: 20, cfg: 7,
+  };
+  const res = await fetch(base + '/prompt', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: workflow, client_id: 'director-web' }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) throw new Error(`ComfyUI /prompt HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const { prompt_id } = await res.json();
+  if (!prompt_id) throw new Error('ComfyUI 未返回 prompt_id');
+  for (let i = 0; i < (opts.maxPoll || 60); i++) {
+    if (opts.isCancelled?.()) throw new Error('任务已取消');
+    await sleep(1000);
+    const h = await fetch(`${base}/history/${prompt_id}`, { signal: AbortSignal.timeout(10000) });
+    if (!h.ok) continue;
+    const hist = await h.json();
+    const entry = hist[prompt_id];
+    const out = entry?.outputs && Object.values(entry.outputs).find(o => Array.isArray(o.images) && o.images.length);
+    if (!out) continue;
+    const img = out.images[0];
+    const view = await fetch(`${base}/view?filename=${encodeURIComponent(img.filename)}&subfolder=${encodeURIComponent(img.subfolder || '')}&type=${encodeURIComponent(img.type || 'output')}`);
+    if (!view.ok) throw new Error(`ComfyUI /view HTTP ${view.status}`);
+    const projectId = opts.projectId || '';
+    const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
+    const abs = path.join(dir, `${safeId(prompt_id)}.png`);
+    fs.writeFileSync(abs, Buffer.from(await view.arrayBuffer()));
+    return { path: relPath(abs, projectId), prompt_id, filename: img.filename };
+  }
+  throw new Error('ComfyUI 生成超时');
+}
+
+/** ComfyUI audio workflow (/prompt -> /history -> /view), aligned with original Qwen3-TTS / IndexTTS2 / YuE2 workflows. */
+export async function comfyGenerateAudio(text, opts = {}) {
+  const cfg = getConfig();
+  const choice = opts.choiceId ? listAudioChoices().choices.find(c => c.id === opts.choiceId) : null;
+  const active = choice ? { provider: { id: choice.providerId, name: choice.providerName, baseUrl: choice.baseUrl }, workflow: { id: choice.workflowId, name: choice.name, file: choice.file, parameters: choice.parameters, candidates: choice.candidates } } : resolveActive('audio');
+  const imageActive = resolveActive('image');
+  const base = (active?.provider?.baseUrl || imageActive?.provider?.baseUrl || cfg.comfyui.baseUrl || '').replace(/\/+$/, '');
+  if (!base) throw new Error('音频服务未配置（在设置→音频服务中配置 ComfyUI 音频工作流）');
+  let workflow = opts.workflow;
+  if (!workflow && active?.workflow?.file) {
+    const doc = getWorkflowFile('audio', active.workflow.file);
+    if (doc) {
+      workflow = JSON.parse(JSON.stringify(doc));
+      const seed = Math.floor(Math.random() * 2 ** 31);
+      const exposed = active.workflow.parameters || [];
+      const params = [...exposed, ...(active.workflow.candidates || [])];
+      const setInput = (p, value) => {
+        const node = workflow[p.nodeId];
+        if (node?.inputs && p.inputKey) node.inputs[p.inputKey] = value;
+      };
+      const matchParam = key => params.find(p => p.id === key || p.name === key || p.label === key || p.inputKey === key
+        || String(p.id || '').split(':')[1] === key
+        || String(p.name || '').endsWith('_' + key) || String(p.label || '').toLowerCase() === String(key).toLowerCase());
+      const manual = new Set();
+      for (const [key, raw] of Object.entries(opts.workflowValues || {})) {
+        if (raw === undefined || raw === null || raw === '') continue;
+        const p = matchParam(key);
+        if (p) { setInput(p, typeof raw === 'object' ? raw : String(raw)); manual.add(p); }
+      }
+      let textBound = false;
+      // 自动绑定只处理 exposed 参数；candidates（language/model/path 等）保持工作流默认值，除非用户在 workflowValues 中显式指定
+      for (const p of exposed) {
+        if (manual.has(p)) continue;
+        const label = String(p.label || ''), name = String(p.name || '');
+        const last = name.split('_').pop();
+        if (p.promptRole === 'negative' || /negative/i.test(label)) setInput(p, opts.negativePrompt || '');
+        // instruct 也标了 auto:true；只按 label / 末段名匹配，避免把 Qwen3VoiceDesign_language 当成 instruct
+        else if (/instruct|voice.?design|style|emotion/i.test(label) || /(^|_)(instruct|voice.?design|style|emotion)$/i.test(last)) setInput(p, opts.instruct || '');
+        else if (p.promptRole === 'positive' || p.auto || /^(prompt|text|positive)$/i.test(label)) {
+          setInput(p, String(text || '').slice(0, 3000)); textBound = true;
+        } else if (p.random || /seed/i.test(label + ' ' + name)) setInput(p, opts.seed ?? seed);
+      }
+      if (!textBound) {
+        for (const n of Object.values(workflow)) {
+          if (n?.inputs && typeof n.inputs.text === 'string') { n.inputs.text = String(text || '').slice(0, 3000); break; }
+        }
+      }
+    }
+  }
+  if (!workflow) throw new Error(`音频工作流不可用：${active?.workflow?.name || active?.provider?.name || '未选择'}`);
+  const res = await fetch(base + '/prompt', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: workflow, client_id: 'director-web' }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) throw new Error(`ComfyUI /prompt HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const { prompt_id } = await res.json();
+  if (!prompt_id) throw new Error('ComfyUI 未返回 prompt_id');
+  for (let i = 0; i < (opts.maxPoll || 90); i++) {
+    if (opts.isCancelled?.()) throw new Error('任务已取消');
+    await sleep(1000);
+    const h = await fetch(`${base}/history/${prompt_id}`, { signal: AbortSignal.timeout(10000) });
+    if (!h.ok) continue;
+    const hist = await h.json();
+    const entry = hist[prompt_id];
+    const out = entry?.outputs && Object.values(entry.outputs).find(o =>
+      (Array.isArray(o.audio) && o.audio.length) || (Array.isArray(o.gifs) && o.gifs.length));
+    const file = out?.audio?.[0] || out?.gifs?.[0];
+    if (!file) continue;
+    const view = await fetch(`${base}/view?filename=${encodeURIComponent(file.filename)}&subfolder=${encodeURIComponent(file.subfolder || '')}&type=${encodeURIComponent(file.type || 'output')}`);
+    if (!view.ok) throw new Error(`ComfyUI /view HTTP ${view.status}`);
+    const ext = /\.([a-z0-9]{2,5})$/i.exec(file.filename || '')?.[1] || 'wav';
+    const projectId = opts.projectId || '';
+    const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
+    const abs = path.join(dir, `${safeId(prompt_id)}.${ext}`);
+    fs.writeFileSync(abs, Buffer.from(await view.arrayBuffer()));
+    return { path: relPath(abs, projectId), prompt_id, filename: file.filename };
+  }
+  throw new Error('ComfyUI 音频生成超时');
+}
+
+/** ComfyUI 视频工作流（/prompt -> /history -> /view），对齐原版 Director 的「视频服务」ComfyUI 工作流。 */
+export async function comfyGenerateVideo(prompt, opts = {}) {
+  const cfg = getConfig();
+  const active = opts.active || resolveActive('video');
+  const imageActive = resolveActive('image');
+  const base = (active?.provider?.baseUrl || imageActive?.provider?.baseUrl || cfg.comfyui.baseUrl || '').replace(/\/+$/, '');
+  if (!base) throw new Error('视频服务未配置（在设置→视频服务中配置 ComfyUI 工作流）');
+  const wf = active?.workflow;
+  if (!wf?.file) throw new Error(`ComfyUI 视频工作流不可用：当前默认视频服务 ${active?.provider?.name || '未设置'} 未关联工作流文件`);
+  const doc = getWorkflowFile('video', wf.file);
+  if (!doc) throw new Error(`ComfyUI 视频工作流文件不存在：${wf.file}`);
+  const workflow = JSON.parse(JSON.stringify(doc));
+  const exposed = wf.parameters || [];
+  const params = [...exposed, ...(wf.candidates || [])];
+  const seed = opts.seed ?? Math.floor(Math.random() * 2 ** 31);
+  const text = String(prompt || '').slice(0, 7000);
+  const shotId = opts.shotId || '';
+  const duration = Math.max(1, Number(opts.duration || 5));
+  const setInput = (p, value) => {
+    const node = workflow[p.nodeId];
+    if (node?.inputs && p.inputKey) node.inputs[p.inputKey] = value;
+  };
+  const matchParam = key => params.find(p => p.id === key || p.name === key || p.label === key || p.inputKey === key
+    || String(p.id || '').split(':')[1] === key
+    || String(p.name || '').endsWith('_' + key) || String(p.label || '').toLowerCase() === String(key).toLowerCase());
+  const manual = new Set();
+  for (const [key, raw] of Object.entries(opts.workflowValues || {})) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    const p = matchParam(key);
+    if (p) { setInput(p, typeof raw === 'object' ? raw : String(raw)); manual.add(p); }
+  }
+  // BanZhang H3 工作流：desk_data 存分镜音画时间线文案，h3_data 存帧长，rack_data 存参考素材位
+  for (const node of Object.values(workflow)) {
+    if (!node?.inputs || typeof node.inputs !== 'object') continue;
+    if (node.class_type === 'CSGlideDeskCS' && typeof node.inputs.desk_data === 'string') {
+      try {
+        const d = JSON.parse(node.inputs.desk_data);
+        const clip = d.cur || d.chain?.clip || 'clip_0001';
+        d.segs = d.segs || {};
+        d.segs[clip] = text;
+        if (shotId) d.chain = { ...(d.chain || {}), shot: shotId };
+        node.inputs.desk_data = JSON.stringify(d);
+      } catch { node.inputs.desk_data = text; }
+    } else if (node.class_type === 'CSGlideCastCS' && typeof node.inputs.h3_data === 'string') {
+      try {
+        const d = JSON.parse(node.inputs.h3_data);
+        if (Number(d.fps || workflow['467']?.inputs?.['⏱️ 帧率'] || 24)) {
+          const fps = Number(d.fps || workflow['467']?.inputs?.['⏱️ 帧率'] || 24);
+          d.length = Math.max(1, Math.round(duration * fps));
+        }
+        if (shotId) d.chain = { ...(d.chain || {}), shot: shotId };
+        node.inputs.h3_data = JSON.stringify(d);
+      } catch {}
+    }
+  }
+  for (const p of exposed) {
+    if (manual.has(p)) continue;
+    const label = String(p.label || ''), name = String(p.name || '');
+    if (/^(desk_data|rack_data)$/i.test(label)) continue; // 由结构化节点逻辑处理，勿用纯文本覆盖
+    if (p.random || /seed/i.test(label + ' ' + name)) setInput(p, seed);
+    else if (/^(prompt|text|positive)$/i.test(label) || p.auto) setInput(p, text);
+    else if (/^(duration|时长|seconds)$/i.test(label) && p.type === 'number') setInput(p, duration);
+  }
+  const res = await fetch(base + '/prompt', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: workflow, client_id: 'director-web' }),
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!res.ok) throw new Error(`ComfyUI 视频 /prompt HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const { prompt_id } = await res.json();
+  if (!prompt_id) throw new Error('ComfyUI 未返回 prompt_id');
+  const started = Date.now();
+  for (let i = 0; i < (opts.maxPoll || 3600); i++) {
+    if (opts.isCancelled?.()) throw new Error('任务已取消');
+    await sleep(1500);
+    let hist;
+    try {
+      // ComfyUI 加载大模型时主线程可能数秒不响应；短暂超时不应中断整次生成。
+      const h = await fetch(`${base}/history/${prompt_id}`, { signal: AbortSignal.timeout(45000) });
+      if (!h.ok) continue;
+      hist = await h.json();
+    } catch (e) {
+      if (opts.isCancelled?.()) throw new Error('任务已取消');
+      if (String(e?.name || '') === 'AbortError' || /aborted|timeout|fetch failed/i.test(String(e?.message || e))) continue;
+      continue;
+    }
+    const entry = hist[prompt_id];
+    if (!entry) {
+      opts.onProgress?.(`ComfyUI 渲染中（已运行 ${Math.round((Date.now() - started) / 1000)}s）…`);
+      continue;
+    }
+    opts.onProgress?.(`ComfyUI 渲染中（已运行 ${Math.round((Date.now() - started) / 1000)}s）…`);
+    if (entry.status?.status_str === 'error' || entry.status?.completed === false) {
+      const msgs = (entry.status?.messages || []).filter(m => m?.[0] === 'execution_error').map(m => m[1]?.exception_message || '').filter(Boolean);
+      throw new Error(`ComfyUI 视频工作流执行失败：${msgs.join('; ').slice(0, 400) || '未知错误'}`);
+    }
+    // BanZhang 合并节点使用自定义输出键 painter_output，其他视频工作流可能是
+    // gifs/videos/images 或任意自定义键，按后缀在所有输出列表中找视频文件。
+    const outputs = Object.values(entry.outputs || {});
+    const keys = ['gifs', 'videos', 'painter_output', 'images'];
+    const allKeys = Array.from(new Set([...keys, ...outputs.flatMap(o => Object.keys(o || {}))]));
+    let file = null;
+    for (const key of allKeys) {
+      for (const out of outputs) {
+        const list = out?.[key];
+        if (!Array.isArray(list)) continue;
+        file = list.find(f => f?.filename && /\.(mp4|webm|mov|mkv)$/i.test(f.filename));
+        if (file) break;
+      }
+      if (file) break;
+    }
+    if (!file) continue;
+    const view = await fetch(`${base}/view?filename=${encodeURIComponent(file.filename)}&subfolder=${encodeURIComponent(file.subfolder || '')}&type=${encodeURIComponent(file.type || 'output')}`, { signal: AbortSignal.timeout(60000) });
+    if (!view.ok) throw new Error(`ComfyUI /view HTTP ${view.status}`);
+    const ext = /\.([a-z0-9]{2,5})$/i.exec(file.filename || '')?.[1] || 'mp4';
+    const projectId = opts.projectId || '';
+    const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
+    const abs = path.join(dir, `${safeId(prompt_id)}.${ext}`);
+    fs.writeFileSync(abs, Buffer.from(await view.arrayBuffer()));
+    return { path: relPath(abs, projectId), prompt_id, filename: file.filename, workflowId: wf.id };
+  }
+  throw new Error('ComfyUI 视频生成超时（工作流长时间未返回结果）');
+}
+
+/** MiniMax H3-compatible /v2/video_generation polling adapter. */
+export async function h3GenerateVideo(prompt, opts = {}) {
+  const cfg = getConfig();
+  const base = (cfg.h3.baseUrl || '').replace(/\/+$/, '');
+  if (!base || !cfg.h3.apiKey) throw new Error('H3 视频 Provider 未配置（在设置页填写 H3 Base URL 与 API Key）');
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.h3.apiKey}` };
+  const payload = {
+    model: cfg.h3.model, prompt: prompt.slice(0, 7000),
+    first_frame_image: opts.firstFrame || undefined, duration: Number(opts.duration || 6),
+  };
+  const res = await fetch(base + '/video_generation', { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`H3 /video_generation HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const data = await res.json();
+  const taskId = data.task_id || data.id;
+  for (let i = 0; i < (opts.maxPoll || 90); i++) {
+    if (opts.isCancelled?.()) throw new Error('任务已取消');
+    await sleep(2000);
+    const q = await fetch(`${base}/video_generation/${taskId}`, { headers, signal: AbortSignal.timeout(15000) });
+    if (!q.ok) continue;
+    const st = await q.json();
+    if (st.status === 'Success' || st.status === 'completed') {
+      const url = st.file?.video_url || st.video_url || st.output?.[0]?.url;
+      if (!url) throw new Error('H3 成功但未提供视频地址');
+      const v = await fetch(url);
+      if (!v.ok) throw new Error(`下载 H3 视频失败 HTTP ${v.status}`);
+      const projectId = opts.projectId || '';
+      const dir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
+      const abs = path.join(dir, `${safeId(taskId)}.mp4`);
+      fs.writeFileSync(abs, Buffer.from(await v.arrayBuffer()));
+      return { path: relPath(abs, projectId), task_id: taskId, remote_url: url };
+    }
+    if (st.status === 'Failed' || st.status === 'failed') throw new Error(st.error?.message || 'H3 生成失败');
+  }
+  throw new Error('H3 生成超时');
+}
+
+/**
+ * Local Tela engine shot video generation (`tela render` CLI).
+ * Uses the configured video provider's binPath / modelDir / checkpoint / textEncoder
+ * and adapts VRAM budget to the currently free GPU memory (CPU spill when low).
+ */
+export async function telaGenerateVideo(prompt, opts = {}) {
+  const provider = opts.provider || resolveActive('video')?.provider || null;
+  const cfg = getConfig();
+  const binPath = String(provider?.binPath || '').trim();
+  if (!binPath || !fs.existsSync(binPath)) throw new Error('Tela 引擎未配置或 tela.exe 不存在（设置→视频服务→binPath）');
+  const modelDir = String(provider?.modelDir || '').trim();
+  const cpCfg = String(provider?.models?.checkpoint || provider?.checkpoint || '').trim();
+  let checkpoint = cpCfg && path.isAbsolute(cpCfg) && fs.existsSync(cpCfg) ? cpCfg : '';
+  if (!checkpoint && cpCfg && modelDir) {
+    const guess = path.join(modelDir, 'diffusion_models', path.basename(cpCfg));
+    if (fs.existsSync(guess)) checkpoint = guess;
+  }
+  if (!checkpoint && modelDir) {
+    const dir = path.join(modelDir, 'diffusion_models');
+    if (fs.existsSync(dir)) checkpoint = fs.readdirSync(dir).find(f => f.endsWith('.safetensors')) || '';
+    if (checkpoint) checkpoint = path.join(dir, checkpoint);
+  }
+  if (!checkpoint) throw new Error('未找到 Tela 模型 checkpoint（设置→视频服务→models.checkpoint）');
+
+  const teCfg = String(provider?.tela?.textEncoder || '').trim();
+  let textEncoder = teCfg && fs.existsSync(teCfg) ? teCfg : '';
+  if (!textEncoder && modelDir) {
+    const roots = [path.join(modelDir, 'text_encoders', 'MiniMax-H3'), path.join(modelDir, 'text_encoders')];
+    for (const root of roots) {
+      if (!fs.existsSync(root)) continue;
+      const found = fs.readdirSync(root).filter(f => /32b.*int8.*convrot/i.test(f) && f.endsWith('.safetensors')).sort();
+      if (found.length) { textEncoder = path.join(root, found[0]); break; }
+    }
+  }
+  if (!textEncoder) throw new Error('未找到匹配 H3（hidden dim 5120）的 32B int8 convrot 文本编码器，请在 Tela 配置里填写 tela.textEncoder');
+
+  // Tela requires width/height to be positive multiples of 32.
+  const [rw, rh] = String(opts.size || provider?.tela?.size || '672x384').split('x').map(Number);
+  const size = `${Math.max(320, Math.round((rw || 672) / 32) * 32)}x${Math.max(192, Math.round((rh || 384) / 32) * 32)}`;
+  const frames = Math.max(25, Math.min(241, Number(opts.frames || Math.round((opts.duration || 3) * 24)) || 25));
+  const steps = Number(provider?.tela?.steps) || 12;
+  const sampler = String(provider?.tela?.sampler || 'euler');
+  const crf = Number(provider?.tela?.crf) || 16;
+
+  // Inspect free GPU memory so the render still works while ComfyUI / the desktop app hold VRAM.
+  let vramBudget = String(provider?.vramBudget || provider?.tela?.vramBudget || '').trim();
+  if (!vramBudget || vramBudget === 'auto') {
+    let freeMiB = 0;
+    try {
+      const { stdout } = await execFileAsync('nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], { timeout: 5000 });
+      freeMiB = Number(String(stdout).trim().split(/\r?\n/)[0]) || 0;
+    } catch {}
+    const gb = Math.max(1, Math.min(12, Math.floor((freeMiB || 1500) / 1024)));
+    vramBudget = `${gb}gb`;
+  }
+
+  const projectId = opts.projectId || '';
+  const outDir = ensureDir(path.join(mediaRootFor(projectId), 'generated'));
+  const outAbs = path.join(outDir, `tela-${safeId(opts.shotId || 'shot')}-${Date.now()}.mp4`);
+  // 成片声音：与原版「成片声音」三选一一致（''/generate → 生成 32kHz 立体声，
+  // forced → 沿用参考视频/音轨原声，可附 :START-END 锁定区间，none → 无声）。
+  const telaCfg = provider?.tela || {};
+  const audioRaw = String(telaCfg.audio ?? '').trim();
+  let audioArg = 'generate';
+  if (audioRaw === 'none') audioArg = 'none';
+  else if (audioRaw === 'forced' || audioRaw.startsWith('forced:') || /[:\\/]/.test(audioRaw)) {
+    audioArg = audioRaw;
+    if (audioRaw === 'forced') {
+      const hasStart = telaCfg.audioStart !== null && telaCfg.audioStart !== undefined && telaCfg.audioStart !== '';
+      const hasEnd = telaCfg.audioEnd !== null && telaCfg.audioEnd !== undefined && telaCfg.audioEnd !== '';
+      if (hasStart || hasEnd) {
+        const start = hasStart ? Number(telaCfg.audioStart) : 0;
+        const end = hasEnd ? Number(telaCfg.audioEnd) : Math.round((frames / 24) * 100) / 100;
+        if (Number.isFinite(start) && Number.isFinite(end)) audioArg = `forced:${start}-${end}`;
+      }
+    }
+  }
+  const args = [
+    'render', '--prompt', String(prompt || '').slice(0, 7000),
+    '--frames', String(frames), '--size', size, '--steps', String(steps), '--sampler', sampler,
+    '--audio', audioArg, '--vram-budget', vramBudget,
+    '--text-encoder', textEncoder, '--models', modelDir, '--checkpoint', checkpoint,
+    '--crf', String(crf),
+  ];
+  // 与原版一致：ramBudget 选「自动」时不传 --ram-budget（默认 auto，按物理内存自适应）
+  const ramBudget = String(telaCfg.ramBudget || '').trim();
+  if (ramBudget && ramBudget !== 'auto') args.push('--ram-budget', ramBudget);
+  // 绑定资产参考图（角色/场景/道具）与角色音色，保证成片身份、场景与声音一致
+  for (const ref of (Array.isArray(opts.refImages) ? opts.refImages : []).slice(0, 6)) {
+    if (ref && fs.existsSync(ref)) args.push('--ref', String(ref).replace(/\\/g, '/'));
+  }
+  if (opts.firstFrame && fs.existsSync(opts.firstFrame)) args.push('--first-frame', String(opts.firstFrame).replace(/\\/g, '/'));
+  if (opts.lastFrame && fs.existsSync(opts.lastFrame)) args.push('--last-frame', String(opts.lastFrame).replace(/\\/g, '/'));
+  if (opts.audioFile && fs.existsSync(opts.audioFile)) {
+    const idx = args.indexOf('--audio');
+    if (idx >= 0) args[idx + 1] = String(opts.audioFile).replace(/\\/g, '/');
+  }
+  if (telaCfg.seedMode === 'fixed' && telaCfg.seed !== null && telaCfg.seed !== undefined && telaCfg.seed !== '') {
+    args.push('--seed', String(telaCfg.seed));
+  }
+  if (telaCfg.cfg !== null && telaCfg.cfg !== undefined && telaCfg.cfg !== '') args.push('--cfg', String(telaCfg.cfg));
+  if (String(telaCfg.shift || '').trim()) args.push('--shift', String(telaCfg.shift).trim());
+  args.push('-o', outAbs);
+  const env = { ...process.env };
+  if (modelDir) env.TELA_MODELS = modelDir;
+  if (provider?.comfyModels) env.COMFYUI_MODELS = provider.comfyModels;
+  else if (modelDir) env.COMFYUI_MODELS = modelDir;
+  if (cfg.ffmpeg?.path) {
+    env.TELA_FFMPEG = cfg.ffmpeg.path;
+    const probe = path.join(path.dirname(cfg.ffmpeg.path), 'ffprobe.exe');
+    if (fs.existsSync(probe)) env.TELA_FFPROBE = probe;
+  }
+  const t0 = Date.now();
+  const proc = execFileAsync(binPath, args, {
+    env, timeout: opts.timeoutMs || 600000, maxBuffer: 20 * 1024 * 1024, windowsHide: true,
+  });
+  let lastLine = '';
+  const note = (chunk) => {
+    const lines = String(chunk || '').split(/\r?\n/).map(s => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').trim()).filter(Boolean);
+    if (lines.length) lastLine = lines[lines.length - 1].slice(-80);
+  };
+  if (proc.child?.stderr) proc.child.stderr.on('data', note);
+  if (proc.child?.stdout) proc.child.stdout.on('data', note);
+  // 取消时立即终止 tela.exe，避免队列被已取消的渲染长期占用；同时回报实时进度。
+  const isCancelled = () => { try { return Boolean(opts.isCancelled?.()); } catch { return true; } };
+  const timer = setInterval(() => {
+    if (isCancelled()) {
+      try { proc.child?.kill(); } catch {}
+    } else if (opts.onProgress) {
+      const el = Math.round((Date.now() - t0) / 1000);
+      opts.onProgress(`Tela 渲染中（${el}s）${lastLine ? ' · ' + lastLine : ''}`);
+    }
+  }, 3000);
+  let stderr = '', stdout = '';
+  try {
+    ({ stderr, stdout } = await proc);
+  } catch (e) {
+    stderr = stderr || String(e?.stderr || '');
+    stdout = stdout || String(e?.stdout || '');
+    const detail = (stderr || stdout || '').trim()
+      || String(e?.message || e).split(/\r?\n/).slice(-6).join('\n');
+    throw new Error(`Tela 渲染失败（exit ${e?.code ?? '?'}）：${detail.slice(-1500)}`);
+  } finally {
+    clearInterval(timer);
+  }
+  if (!fs.existsSync(outAbs) || fs.statSync(outAbs).size < 1024) {
+    throw new Error(`Tela 未生成视频文件：${String(stderr || stdout).slice(-500)}`);
+  }
+  return {
+    path: relPath(outAbs, projectId), url: mediaUrl(relPath(outAbs, projectId)),
+    engine: 'tela', size, frames, steps, vramBudget, checkpoint: path.basename(checkpoint),
+    seconds: Math.round((Date.now() - t0) / 1000),
+    bytes: fs.statSync(outAbs).size,
+  };
+}
+
+/** Rasterize an SVG frame to PNG via headless Edge (cached alongside the SVG). */
+export async function rasterizeSvg(absSvg) {
+  const png = absSvg.replace(/\.svg$/i, '.png');
+  if (fs.existsSync(png) && fs.statSync(png).size > 1000) return png;
+  const candidates = [
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ];
+  const edge = candidates.find(p => fs.existsSync(p));
+  if (!edge) return null;
+  const url = 'file:///' + absSvg.replace(/\\/g, '/');
+  await execFileAsync(edge, [
+    '--headless', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
+    `--screenshot=${png}`, '--window-size=1280,720', url,
+  ], { timeout: 30000 });
+  return fs.existsSync(png) ? png : null;
+}
+
+/** Assemble shot media with ffmpeg (normalized filter_complex concat, optional audio). */
+/** Overlay exact dialogue TTS onto a rendered shot while keeping its ambient/music track. */
+export async function mixAudioIntoVideo(videoAbs, audioAbs, opts = {}) {
+  const cfg = getConfig();
+  const ffmpeg = cfg.ffmpeg?.path || 'ffmpeg';
+  if (!ffmpeg || !fs.existsSync(videoAbs) || !fs.existsSync(audioAbs)) return videoAbs;
+  const duration = Math.max(0.5, Number(opts.duration || 5));
+  const delay = Math.max(0, Number(opts.delayMs ?? 300));
+  const out = videoAbs.replace(/\.([^.]+)$/, '') + '.voiced.mp4';
+  const hasBg = hasAudioStream(videoAbs, ffmpeg);
+  const filter = [
+    `[1:a]adelay=${delay}|${delay},apad,atrim=0:${duration},volume=${opts.voiceVolume ?? 1.2}[vo]`,
+    hasBg ? `[0:a]volume=${opts.bgVolume ?? 0.45}[bg];[bg][vo]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`
+      : `[vo]anull[aout]`,
+  ].join(';');
+  const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoAbs, '-i', audioAbs,
+    '-filter_complex', filter, '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac',
+    '-ar', '48000', '-ac', '2', '-shortest', out];
+  try {
+    await execFileAsync(ffmpeg, args, { timeout: 120000, maxBuffer: 2 * 1024 * 1024 });
+    fs.renameSync(out, videoAbs);
+    return videoAbs;
+  } catch (e) {
+    try { if (fs.existsSync(out)) fs.unlinkSync(out); } catch {}
+    throw new Error(`对白混音失败：${String(e.stderr || e.message).slice(-400)}`);
+  }
+}
+
+export async function ffmpegAssemble(studio, opts = {}) {
+  const cfg = getConfig();
+  const shots = opts.shots?.length ? opts.shots : (studio.shots || []);
+  if (!shots.length) throw new Error('没有可合成的镜头');
+  const projectId = studio.project?.id || opts.projectId || '';
+  const outDir = ensureDir(path.join(mediaRootFor(projectId), 'exports'));
+  const name = opts.name || `episode-${safeId(studio.project?.id)}-${Date.now()}`;
+  const outAbs = path.join(outDir, `${name}.mp4`);
+  const tmpAbs = path.join(outDir, `${name}.exporting.mp4`);
+  const totalSec = shots.reduce((sum, s) => sum + Math.max(0.5, Math.min(60, Number(s.duration_sec || 3))), 0);
+  const [W, H] = resolveOutputSize(studio, opts);
+  const notify = (percent, label) => emitProgress('film_progress', {
+    projectId, taskId: opts.taskId || '', percent: Math.min(100, Math.max(0, Math.round(percent))), label,
+  });
+  notify(0, '正在导出成片');
+  const inputs = [], filters = [], vLabels = [], aLabels = [];
+  for (let i = 0; i < shots.length; i++) {
+    const s = shots[i];
+    const dur = Math.max(0.5, Math.min(60, Number(s.duration_sec || 3)));
+    const raw = (s.extra?.video_path || s.extra?.videoGen?.slotPaths?.video || s.video_path || s.start_image || '')
+      .replace(/^\/?api\/media\//, '');
+    let abs = raw ? (safeMediaPath(raw, projectId) || safeMediaPath('media/' + raw, projectId)) : '';
+    if (!abs && raw && path.isAbsolute(raw) && fs.existsSync(raw)) abs = raw;
+    if (!abs && raw) console.warn(`[film] 镜头 ${s.number || i + 1} 媒体文件未找到：${raw}`);
+    if (abs && /\.svg$/i.test(abs)) {
+      try { abs = (await rasterizeSvg(abs)) || ''; } catch { abs = ''; }
+    }
+    const ext = (abs ? path.extname(abs).toLowerCase() : '');
+    const isVideo = ['.mp4', '.mov', '.webm', '.mkv', '.avi'].includes(ext);
+    const isImage = ['.png', '.jpg', '.jpeg', '.webp', '.bmp'].includes(ext);
+    const withAudio = isVideo && hasAudioStream(abs, cfg.ffmpeg.path || 'ffmpeg');
+    if (isImage) inputs.push('-loop', '1', '-framerate', '24', '-t', String(dur), '-i', abs);
+    else if (isVideo) inputs.push('-t', String(dur), '-i', abs);
+    else inputs.push('-f', 'lavfi', '-t', String(dur), '-i', 'color=c=0x111c2e:s=1280x720:r=24');
+    const vLabel = `v${i}`, aLabel = `a${i}`;
+    vLabels.push(`[${vLabel}]`);
+    aLabels.push(`[${aLabel}]`);
+    filters.push(
+      `[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=24,format=yuv420p,trim=duration=${dur},tpad=stop_mode=clone:stop_duration=${dur},trim=duration=${dur},setpts=PTS-STARTPTS[${vLabel}]`
+    );
+    // 有音轨的视频保留原声（旁白/对白），无音轨镜头补静音，保证 concat 音画同步
+    filters.push(withAudio
+      ? `[${i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad,atrim=duration=${dur},asetpts=PTS-STARTPTS[${aLabel}]`
+      : `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur},asetpts=PTS-STARTPTS[${aLabel}]`);
+  }
+  const concatLabels = vLabels.flatMap((v, i) => [v, aLabels[i]]).join('');
+  filters.push(`${concatLabels}concat=n=${shots.length}:v=1:a=1[outv][outa]`);
+  const args = [
+    '-y', ...inputs, '-filter_complex', filters.join(';'),
+    '-map', '[outv]', '-map', '[outa]',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-r', '24',
+    '-c:a', 'aac', '-movflags', '+faststart',
+    '-nostats', '-progress', 'pipe:1', tmpAbs,
+  ];
+  try {
+    await runFfmpegWithProgress(cfg.ffmpeg.path || 'ffmpeg', args, {
+      timeoutMs: opts.timeoutMs || 300000,
+      totalSec: Math.max(1, totalSec),
+      isCancelled: opts.isCancelled,
+      notify,
+    });
+    fs.renameSync(tmpAbs, outAbs);
+  } catch (e) {
+    try { if (fs.existsSync(tmpAbs)) fs.unlinkSync(tmpAbs); } catch {}
+    throw e.message === '已取消导出' ? e : new Error(`ffmpeg 合成失败：${String(e.stderr || e.message).slice(-600)}`);
+  }
+  return { path: relPath(outAbs, projectId), url: mediaUrl(relPath(outAbs, projectId)), shots: shots.length };
+}
+
+function resolveOutputSize(studio, opts = {}) {
+  if (Number(opts.width) > 0 && Number(opts.height) > 0) return [opts.width, opts.height];
+  const extra = studio.project?.extra || {};
+  if (Number(studio.project?.width) > 0 && Number(studio.project?.height) > 0) {
+    return [Number(studio.project.width), Number(studio.project.height)];
+  }
+  if (studio.project?.aspect === '9:16' || /9\s*[:：]\s*16/.test(String(studio.project?.aspect || ''))) return [720, 1280];
+  const text = JSON.stringify({ topic: extra.topic || {}, notes: extra.notes || '' });
+  if (/9\s*[:：]\s*16|竖屏/.test(text)) return [720, 1280];
+  return [1280, 720];
+}
+
+const audioProbeCache = new Map();
+function hasAudioStream(abs, ffmpegBin) {
+  if (!abs || !fs.existsSync(abs)) return false;
+  if (audioProbeCache.has(abs)) return audioProbeCache.get(abs);
+  let found = false;
+  try {
+    execFileSync(ffmpegBin, ['-hide_banner', '-i', abs], { timeout: 8000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    const info = String((e.stderr || '') + (e.stdout || ''));
+    found = /Stream #\d+:\d+[^:]*: Audio:/i.test(info);
+  }
+  audioProbeCache.set(abs, found);
+  return found;
+}
+
+function runFfmpegWithProgress(bin, args, { timeoutMs, totalSec, isCancelled, notify }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '', stdout = '', settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true; child.kill('SIGTERM');
+      reject(new Error(`ffmpeg 合成超时（${Math.round(timeoutMs / 1000)}s）`));
+    }, timeoutMs);
+    const cancelTimer = setInterval(() => {
+      if (isCancelled?.() && !settled) {
+        settled = true; child.kill('SIGTERM');
+        clearTimeout(timer); clearInterval(cancelTimer);
+        reject(new Error('已取消导出'));
+      }
+    }, 400);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      const lines = stdout.split(/\r?\n/);
+      stdout = lines.pop() || '';
+      for (const line of lines) {
+        const m = line.match(/^out_time=(?:(\d+):)?(\d{2}):(\d{2})\.(\d+)/);
+        if (m) {
+          const sec = (Number(m[1] || 0) * 3600) + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1e6;
+          notify(Math.min(99, (sec / totalSec) * 100), `正在导出成片 ${Math.min(99, Math.round((sec / totalSec) * 100))}%`);
+        }
+      }
+    });
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString('utf8')).slice(-8000); });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); clearInterval(cancelTimer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); clearInterval(cancelTimer);
+      if (code === 0) { notify(100, '成片已导出'); resolve(); }
+      else reject(new Error(stderr || `ffmpeg 退出码 ${code}`));
+    });
+  });
+}

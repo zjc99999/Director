@@ -1,0 +1,24 @@
+{
+  "llm": {
+    "enabled": false,
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "gpt-4o-mini",
+    "timeoutMs": 60000
+  },
+  "comfyui": {
+    "baseUrl": "http://127.0.0.1:8189"
+  },
+  "video": {
+    "provider": "comfyui"
+  },
+  "h3": {
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "MiniMax-Hailuo-02"
+  },
+  "ffmpeg": {
+    "path": "ffmpeg"
+  },
+  "engine": "local-template"
+}

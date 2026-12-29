@@ -1,0 +1,45 @@
+# ---------- 依赖 ----------
+node_modules/
+
+# ---------- 构建产物 ----------
+web-director/web/dist/
+
+# ---------- 本机密钥与配置（仓库只提供 config.example.json） ----------
+web-director/config.json
+.env
+.env.*
+!.env.example
+
+# ---------- 日志 / PID ----------
+*.log
+*.err
+*.pid
+web-director/.service-*.pid
+
+# ---------- 运行时数据（工作区、数据库、导出产物） ----------
+director/
+workspace/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite.bak*
+*.db
+*.db-shm
+*.db-wal
+*.db.bak*
+*.dmproj
+*.bak-pre-*
+
+# ---------- 逆向分析 / 本地调试产物（不随仓库发布） ----------
+_extracted/
+tools/
+web-director/tools/
+asar_header.json
+_tmp_browser.png
+
+# ---------- 编辑器 / 系统 ----------
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
