@@ -144,7 +144,7 @@ cd web-director
 npm test                             # 等价于 npm --prefix server test，即 node --test test/*.test.mjs
 ```
 
-当前分为六组 `node:test` 用例（共 35 项）：
+当前分为七组 `node:test` 用例（共 52 项）：
 
 - **媒体核心**（`server/test/media.test.mjs`）：`transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与暴露参数注入、BanZhang H3 `CSGlideCastCS` 工作流自动切 `fl2va` 并写入 `h3_data.slots` 与 `chain` 身份（含仅 ref2va 权重时明确跳过）、H3 尾部用原生 `MiniMaxH3AddGuide` + `RepeatImageBatch` 把尾帧做成 22 帧 guide clip、按 `size/aspectRatio` 设置图片工作流画幅、相似度宽高比惩罚，以及 H3 直连视频首/尾帧 data URL 提交与成片下载。
 - **关键帧单元**（`server/test/keyframes.unit.test.mjs`）：`listBoundaries` 的分集隔离与多集排序、边界提示词哈希稳定性、边界帧只承接上一镜（开场只作场景/构图锚点、只写最后一拍收尾动作，不泄露下一镜角色或动作）、横向单幅尺寸校验、出镜前抽帧预检、阈值/重试次数规范化、`boundaryStatus` 与 `evaluateShotContinuity` 的 pass/fail/skipped/error 分支。
@@ -152,6 +152,7 @@ npm test                             # 等价于 npm --prefix server test，即 
 - **P2 连续性集成**（`server/test/p2.integration.test.mjs`）：真实 Fastify + 临时 SQLite schema + 本地 mock 视频/ffmpeg，覆盖边界关键帧接口与 `keyframe_generate` 任务产出、`shot_video` 首尾边界关键帧注入与低相似度自动重试（每次重试使用新种子）、保留最佳候选、`continuity/recheck` 与 `continuity/accept` 人工确认，以及批量视频任务透传阈值/重试参数。
 - **平滑过渡单元**（`server/test/continuity.unit.test.mjs`）：预设与配置归一化、`decideSeamMode` 严格/链拍/自由与自动降级、`analyzeShotSmoothness` 镜头内孤立跳变与分屏检测、`combineContinuityCheck` 与平滑过渡提示词构造。
 - **Agent 衔接约束**（`server/test/continuity-agent.test.mjs`）：预设 `autoLinkPrev`、项目复制继承平滑过渡配置、Agent 本地分镜模板默认开启「接上一镜」与衔接描述，以及应用分镜提案时默认接上一镜（显式 false 与「自由创作」模式保持原值）、带提示词时同步 `prompt_status=ready`。
+- **H3 提示词规范**（`server/test/h3-prompt.unit.test.mjs`）：T2VA/I2VA/FL2VA/L2VA 首行对齐指令、三字段结构、按 `duration_sec` 的 1/4、1/2、3/4 中间变化与末段收敛、禁止末帧硬切/跳变的过渡约束，以及逐镜 H3 上下文推断。
 
 测试使用临时工作区、临时配置（`DIRECTOR_CONFIG_PATH`）与本地 mock HTTP 服务，不读写真实工作区、不调用外部模型；其中合成、抽帧与导出用例需要 PATH 中或测试环境变量 `DIRECTOR_FFMPEG_BIN` 指定的 ffmpeg（含 libx264/AAC）可用。仓库已配置 GitHub Actions（`.github/workflows/ci.yml`），在 push/PR 时于 Ubuntu + Node 22 上执行后端测试与前端构建。
 
@@ -215,6 +216,7 @@ DIRECTOR_WORKSPACE="$HOME/Director/workspace" DIRECTOR_WEB_PORT=3000 DIRECTOR_BI
 - 当前任务队列为**进程内串行队列**（状态持久化在 `dm_tasks`），服务重启会把运行中的任务标记为失败（`服务重启中断`），需要重新提交。
 - 视频/图片/音频/成片依赖外部服务与 ffmpeg；不可用时会按功能降级（SVG 资产卡、离线分镜播放器、HTML 成片播放器、视频模型自带音频等），并在任务详情中记录原因。
 - 镜头衔接优先使用边界关键帧，不要求上一镜先有成片；上一镜无成片或抽帧失败时会回退到手动首帧，并被记录在镜头卡片与任务详情中。第 1 镜没有入镜边界时，只要出镜边界（本镜→镜 2）已就绪，也会按 `strict` 锚定出镜尾帧并做一致性校验，不会退化为 `chain`。普通 ComfyUI 视频工作流需暴露首/尾帧参数才会注入，否则按工作流默认生成并告警；BanZhang `CSGlideCastCS` 工作流（如「minimax h3-三采-1224」）会自动切 `fl2va` 并写入 `h3_data.slots.first`，检测到原生 `MiniMaxH3AddGuide` 时还会把尾帧重复成 22 帧 guide clip 锚在片尾，避免最后一帧突跳，无需额外暴露参数。若仅使用 ref2va 权重，首/尾帧会被明确标记为跳过；若工作流缺少合法的 `h3_data.chain` 身份，ComfyUI 侧续拍归档会报错。
+- **H3 分镜提示词与平滑过渡**：`server/src/h3-prompt.js` 按 MiniMax H3 规范组织每条分镜提示词（首行对齐指令 + `integrated_multimodal_description` / `overall_soundscape` / `non_diegetic_music`），结合剧情、对白、声景、风格锁定与 `duration_sec` 写出 1/4、1/2、3/4 可观察中间变化及末段差异收敛，明确禁止为凑首尾帧插入硬切或最后一瞬跳变。`providers.js` 的「生成分镜提示词」节点与本地模板、`queue.js` 实际提交到 H3 的 `fullPrompt` 共用这套编排；角色定妆改用 `<Subject N>` 纯文字身份清单，避免与 H3 首尾帧 `<Picture N>` 编号冲突。
 - 项目不包含自动化建表/迁移脚本；数据兼容性以原桌面端生成的 schema 为前提。
 - 仓库目前未附带开源许可证，公开发布前请确认授权与许可证选择。
 

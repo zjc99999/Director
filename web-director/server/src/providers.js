@@ -5,6 +5,7 @@ import { all } from './db.js';
 import { getAgentRuntimeSettings, getPlatformSettings } from './platform-settings.js';
 import { findPreset, presetsForSection, ZHIPU_FREE_MODELS } from '../../web/src/common/providerPresets.js';
 import { expandFlatOutline } from './project-manager.js';
+import { buildH3NodeRules, buildLocalH3ShotPrompt, buildH3ShotContext } from './h3-prompt.js';
 
 /** Resolve the effective LLM provider.
  *  Original platform model: presets are templates only; configured Rows = builtin (zhipu/ollama)
@@ -311,11 +312,11 @@ export function contextSummary(studio) {
 const SYSTEM_PROMPT = `你是「导演大师」的短剧/动画短片创作 Agent，严格按用户要求的 JSON 结构输出，不输出解释文字。
 保持角色、场景、道具与风格锁定的一致性；对白简洁、有冲突与钩子；分镜按秒级节拍拆分。
 输出必须是合法 JSON 对象，使用中文内容；【铁律】只输出「期望 JSON 顶层键」中列出的键，禁止输出 topic / outline / scenes / shots / assets 等未被要求的顶层键，禁止输出整套项目数据。
-updates 数组元素字段：{ "id": "当前镜头ID", "prompt": "视频生成提示词（含 detailed_description 与 negative_prompt）", "frame_prompt": "分镜图提示词" }；id 必须取自「当前项目上下文」中已有镜头的 id，不得编造。
+updates 数组元素字段：{ "id": "当前镜头ID", "prompt": "视频生成提示词（按 MiniMax H3 规范：首行对齐指令 + integrated_multimodal_description / overall_soundscape / non_diegetic_music）", "frame_prompt": "分镜图提示词" }；id 必须取自「当前项目上下文」中已有镜头的 id，不得编造。
 shot_updates 数组元素字段：{ "id": "当前镜头ID", "visual": "画面描述", "dialogue": "对白", "duration_sec": 3 }；id 必须取自已有镜头 id。
 asset_updates 数组元素字段：{ "id": "当前资产ID", "description": "设定描述", "identity_lock": "身份锁定要点", "negativePrompt": "负面提示词", "styleNotes": "画风说明", "voiceNotes": "音色说明", "voicePrompt": "音频/TTS 生成提示词", "image_prompt": "参考图提示词" }；id 必须取自已有资产 id。资产画像/补全技能只写设定与身份锁，不改写已有 image_prompt；只有图片提示词技能才写 image_prompt，音频提示词技能才写 voiceNotes（音色设计说明/instruct）与 voicePrompt（不超过120字的朗读文本）。
 scenes 数组元素字段：{ "episode": 1, "number": 1, "heading": "场次标题", "action": "动作", "dialogue": "对白", "emotion": "情绪", "duration_sec": 8, "visual": "画面描述" }；episode 为从 1 开始的集号，number 为从 1 开始的场次序号。
-shots 数组元素字段（与原版分镜表对齐，必须绑定上下文中的资产 ID，禁止编造 ID）：{ "number": 1, "sceneId": "当前场次ID", "sceneNumber": 1, "durationSec": 3, "mode": "r2v", "title": "镜头标题", "visual": "秒级画面描述", "dialogue": "对白/旁白", "transition": "切", "size": "wide|medium|close|closeup|detail", "camera": "Static Shot|Pan|Tracking|...", "linkPrev": true, "continuity": "与前镜衔接", "hook": "钩子", "framePrompt": "中文分镜图提示词", "soundscape": "声景/环境音", "characterIds": ["本镜出现的角色资产ID"], "sceneAssetId": "本镜场景资产ID（复用同一地点同一张图）", "propIds": ["本镜出现的道具资产ID"], "voiceNames": ["本镜说话角色名，须有对应音色"], "prompt": "H3 六段式视频提示词（subject_definitions/summary/retention_analysis/detailed_description/overall_soundscape/non_diegetic_music，用 <Subject N> 对应 <Picture N> 锁定参考图）" }；每个分集至少 3 个镜头，number 为从 1 开始的连续序号；所有 characterIds/sceneAssetId/propIds 必须取自「当前项目上下文」assets 的真实 ID，同一地点/角色/道具必须复用同一 ID 保证成片一致。连续镜头的平滑约束：同一集第 2 镜起 linkPrev 设为 true、transition 默认「切」（导出时自动补 0.4 秒短淡化）；visual 与 continuity 写清本镜首态→尾态的动作/光影过渡，保持机位、景别、人物站位与光线稳定，禁止跳切、分屏、拼图或多格画面；首尾帧锚定与降级由项目「平滑过渡」配置自动决定，不要在镜头 JSON 中指定首尾帧图片或锚定强度。
+shots 数组元素字段（与原版分镜表对齐，必须绑定上下文中的资产 ID，禁止编造 ID）：{ "number": 1, "sceneId": "当前场次ID", "sceneNumber": 1, "durationSec": 3, "mode": "r2v", "title": "镜头标题", "visual": "秒级画面描述", "dialogue": "对白/旁白", "transition": "切", "size": "wide|medium|close|closeup|detail", "camera": "Static Shot|Pan|Tracking|...", "linkPrev": true, "continuity": "与前镜衔接", "hook": "钩子", "framePrompt": "中文分镜图提示词", "soundscape": "声景/环境音", "characterIds": ["本镜出现的角色资产ID"], "sceneAssetId": "本镜场景资产ID（复用同一地点同一张图）", "propIds": ["本镜出现的道具资产ID"], "voiceNames": ["本镜说话角色名，须有对应音色"], "prompt": "H3 规范视频提示词（首行对齐指令 + integrated_multimodal_description / overall_soundscape / non_diegetic_music，按 durationSec 编排连续时间线）" }；每个分集至少 3 个镜头，number 为从 1 开始的连续序号；所有 characterIds/sceneAssetId/propIds 必须取自「当前项目上下文」assets 的真实 ID，同一地点/角色/道具必须复用同一 ID 保证成片一致。连续镜头的平滑约束：同一集第 2 镜起 linkPrev 设为 true、transition 默认「切」（导出时自动补 0.4 秒短淡化）；visual 与 continuity 写清本镜首态→尾态的动作/光影过渡，保持机位、景别、人物站位与光线稳定，禁止跳切、分屏、拼图或多格画面；首尾帧锚定与降级由项目「平滑过渡」配置自动决定，不要在镜头 JSON 中指定首尾帧图片或锚定强度。
 assets 数组元素字段：{ "type": "character|scene|prop|standing|audio|video|reference", "name": "名称", "description": "外观与设定描述", "identity_lock": "身份锁定要点", "negativePrompt": "负面提示词", "styleNotes": "画风说明", "voiceNotes": "音色说明", "voicePrompt": "音频生成提示词", "image_prompt": "参考图提示词" }。
 outline 对象字段（对齐原版首轮扁平大纲骨架，后续由服务确定性展开为十章，不要一次性输出嵌套十章 JSON）：{ "logline":"一句话故事", "coreConflict":"核心冲突", "synopsis":"故事梗概", "want":"Want外在目标", "need":"Need内在需求", "flaw":"性格缺陷", "setting":"时代与主要活动场所概述", "location":"主要活动场所", "rules":"世界硬规则", "characters":[{"name":"角色名，含出场主要角色","desc":"一句话定位/外貌/功能"}], "episodeCount": 集数, "episodeSample":[{"number":1,"title":"集名","logline":"本集一句话卖点","synopsis":"本集要发生什么"}], "paywallCount": 付费卡点数量, "satisfaction":"爽点矩阵", "act1":{"events":"第一幕事件","relations":"关系建立"}, "act2":{"events":"第二幕对抗升级","turning":"认知翻转"}, "act3":{"events":"第三幕决战真相","ending":"主线收束"} }；所有字段必须填写具体内容，禁止留空或占位符，characters 必须列全主要与对话角色。`;
 
@@ -412,6 +413,10 @@ function nodePromptRules(contract, studio, opts) {
     else lines.push(`为全部 ${shots.length} 个镜头各生成一条 updates（id 逐一对应），不要省略也不要编造 id。`);
     if (node === 'frame_prompt') lines.push('每条 updates 只填 frame_prompt（分镜图提示词），不要填 prompt。');
     else lines.push('【声音与对白/旁白，必须执行】逐镜读取上下文中的 dialogue（对白/旁白原文）、soundscape、voiceNames 及音频资产的 voiceNotes：凡 dialogue 非空，必须在 prompt 的声音/对白段落逐字保留该台词（含说话人与「旁白」标注、语气），并写明对应音色与声场；禁止只写环境音、氛围声而漏掉台词，禁止改写、删减或虚构台词；dialogue 为空时只写 soundscape/环境音，不虚构对白。');
+    if (node === 'shot_h3' || node === 'pack_h3') {
+      const h3Rules = buildH3NodeRules(studio);
+      if (h3Rules) lines.push(h3Rules);
+    }
   }
   if (keys.includes('shot_updates') && !keys.includes('updates')) {
     const shots = studio?.shots || [];
@@ -902,28 +907,16 @@ export function localGenerate(skillKey, studio, instruction = '', agentContext =
     const targets = wantedIds
       ? shots.filter(s => wantedIds.includes(String(s.id)))
       : (allShots ? shots : [targetShot || shots[0] || null].filter(Boolean));
-    const subjectDefs = assets.filter(a => ['character', 'scene', 'prop'].includes(a.type))
-      .slice(0, 6).map((a, i) => `<Subject ${i + 1}> is the ${a.type} ${a.name}.`).join('\n');
+    const h3CtxMap = new Map(buildH3ShotContext(scopedStudio).map(c => [String(c.id), c]));
     const makePrompt = (s, i) => {
       const body = s?.visual || p.logline || 'Warm picture-book style, soft lantern light, gentle camera push-in, consistent identity.';
       if (loc === 'frame_prompt') return `分镜图提示词：${body}，绘本暖色调，柔和侧光，主体清晰，无文字水印`;
-      const dialogue = String(s?.dialogue || '').trim();
-      const soundscape = String(s?.soundscape || '').trim();
+      const ctx = h3CtxMap.get(String(s?.id)) || {};
       const voiceNames = s?.voiceNames || [];
       const voiceNotes = assets.find(a => a.type === 'audio' && voiceNames.some(n => a.name.includes(String(n))))?.voiceNotes || '';
-      const soundParts = [
-        dialogue ? `对白/旁白（逐字保留，勿改写）：${dialogue}` : '',
-        soundscape ? `环境声/声景：${soundscape}` : '',
-        voiceNames.length ? `说话人/音色：${voiceNames.join('、')}` : '',
-        voiceNotes ? `音色设定：${voiceNotes.slice(0, 180)}` : '',
-      ].filter(Boolean);
-      return [
-        subjectDefs ? `subject_definitions:\n${subjectDefs}\n` : '',
-        'summary:\n[reference generation] preserve locked character appearance, scene lighting and prop details.\n',
-        `detailed_description:\n${body}`,
-        soundParts.length ? `\noverall_soundscape:\n${soundParts.join('\n')}\n` : '',
-        '\nnegative_prompt:\ntext watermark, deformed hands, inconsistent face, flicker, extra limbs',
-      ].filter(Boolean).join('\n');
+      const sound = [s?.soundscape, voiceNames.length ? `Voices: ${voiceNames.join(', ')}` : '', voiceNotes ? voiceNotes.slice(0, 180) : '']
+        .filter(Boolean).join('; ');
+      return buildLocalH3ShotPrompt({ ...s, visual: body, soundscape: sound }, ctx);
     };
     if (!targets.length) {
       return {
@@ -1166,6 +1159,7 @@ export function localGenerate(skillKey, studio, instruction = '', agentContext =
     const targets = allShots ? shots : [targetShot || shots[0] || null].filter(Boolean);
     const isFrame = skillKey === 'drama-06-frame-prompt';
     if (!targets.length) return { engine, summary: '还没有分镜，请先拆分镜', payload: null };
+    const h3CtxMap = new Map(buildH3ShotContext(scopedStudio).map(c => [String(c.id), c]));
     return {
       engine,
       summary: isFrame ? `生成 ${targets.length} 个镜头的分镜图提示词` : `生成 ${targets.length} 个镜头的 H3 视频提示词`,
@@ -1177,7 +1171,7 @@ export function localGenerate(skillKey, studio, instruction = '', agentContext =
           return {
             id: s.id || '', number: s.number || i + 1,
             ...(isFrame ? { frame_prompt: `分镜图提示词：${body}，绘本暖色调，柔和侧光，主体清晰，无文字水印` } : {
-              prompt: `detailed_description:\n${body}\nnegative_prompt:\ntext watermark, deformed hands, inconsistent face, flicker, extra limbs`,
+              prompt: buildLocalH3ShotPrompt({ ...s, visual: body }, h3CtxMap.get(String(s?.id))),
             }),
           };
         }),

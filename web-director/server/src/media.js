@@ -265,6 +265,11 @@ function workflowSupportsH3Fl2va(workflow) {
   return false;
 }
 
+/** Whether a ComfyUI workflow is a BanZhang H3 desk/cast workflow (uses the H3 prompt spec). */
+export function isH3ComfyWorkflow(workflow) {
+  return Object.values(workflow || {}).some(n => n?.class_type === 'CSGlideDeskCS' || n?.class_type === 'CSGlideCastCS');
+}
+
 const compatibleGuideFrames = (frames = 22) => {
   const raw = Number(frames);
   if (!Number.isFinite(raw) || raw < 5) return 0;

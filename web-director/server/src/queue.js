@@ -4,10 +4,11 @@ import crypto from 'node:crypto';
 import { all, get, run, now, uid, updateRow, insertRow, parseJson, safeMediaPath, resolveMediaRoot } from './db.js';
 import { loadStudio, createTask } from './actions.js';
 import { saveAsset } from './asset-manager.js';
-import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities, extractVideoFrame, frameAsDataUrl } from './media.js';
+import { generateStoryboard, generateAssetCard, comfyGenerateImage, comfyGenerateAudio, comfyGenerateVideo, h3GenerateVideo, telaGenerateVideo, ffmpegAssemble, mixAudioIntoVideo, probeMediaCapabilities, extractVideoFrame, frameAsDataUrl, isH3ComfyWorkflow } from './media.js';
 import { resolveActive, getPlatformSettings, listAudioChoices, resolveAudioChoiceId } from './platform-settings.js';
 import { ensureBoundaryKeyframe, resolveShotKeyframeTargets, evaluateShotContinuity, normalizeThreshold, normalizeRetries } from './keyframes.js';
 import * as continuity from './continuity.js';
+import * as h3Prompt from './h3-prompt.js';
 
 const pending = [];
 const cancelled = new Set();
@@ -273,6 +274,11 @@ async function execute(task, params) {
       const refManifest = refAssets.length
         ? '参考图身份锁定：' + refAssets.map((a, i) => `<Picture ${i + 1}> = ${a.type === 'character' ? '角色' : a.type === 'scene' ? '场景' : '道具'}「${a.name}」${a.extra?.identityLock || a.description ? '，' + String(a.extra?.identityLock || a.description).slice(0, 120) : ''}`).join('；') + '。'
         : '';
+      // H3 的 <Picture N> 专供首/尾帧（fl2va 下 Picture 1/2 被首/末帧占用），
+      // 资产身份改用纯文字 <Subject N> 描述，避免与 H3 参考图编号冲突。
+      const subjectManifest = refAssets.length
+        ? '主体身份锁定（仅文字描述）：' + refAssets.map((a, i) => `<Subject ${i + 1}> = ${a.type === 'character' ? '角色' : a.type === 'scene' ? '场景' : '道具'}「${a.name}」${a.extra?.identityLock || a.description ? '，' + String(a.extra?.identityLock || a.description).slice(0, 120) : ''}`).join('；') + '。'
+        : '';
       const soundscapeLine = [setup.soundscape ? `声景：${setup.soundscape}` : '', shot.dialogue ? `对白：${shot.dialogue}` : ''].filter(Boolean).join('\n');
 
       // —— 镜头衔接（P2）：连续镜头边界优先共享预生成的“边界关键帧”；
@@ -412,6 +418,19 @@ async function execute(task, params) {
       };
       const lastFrameAbsStrict = () => manualLastAbs || plannedLastAbs || '';
       const makeGenerationPrompt = (mode, frames) => {
+        if (useH3Prompt) {
+          const prevState = prevShot ? String(prevShot.setup?.hook || prevShot.setup?.continuity || prevShot.visual || '').slice(0, 120) : '';
+          const nextState = nextShot ? String(nextShot.setup?.continuity || nextShot.setup?.hook || nextShot.visual || '').slice(0, 120) : '';
+          return h3Prompt.composeH3Prompt({
+            basePrompt: prompt,
+            mode: h3Prompt.inferH3Mode({ frames, firstFrame: frames.firstFrameAbs, lastFrame: frames.lastFrameAbs }),
+            durationSec: Number(params.seconds || shot.duration_sec || 5),
+            lastShotNumber: Number(shot.number) || 1,
+            prevBeat: prevState, nextBeat: nextState,
+            soundscape: soundscapeLine, dialogue: shot.dialogue,
+            firstAnchored: !!frames.firstFrameAbs, lastAnchored: !!frames.lastFrameAbs,
+          });
+        }
         const linkPrompt = continuity.buildContinuityPrompt({
           mode, prevShot, shot, nextShot,
           headSource: linkInfo.source === 'boundary_keyframe' ? '入镜边界关键帧' : '',
@@ -452,6 +471,7 @@ async function execute(task, params) {
       const duration = Number(params.seconds || shot.duration_sec || 5);
       const useTela = params.engine === 'tela' || (!params.engine && active?.provider?.kind === 'tela');
       const useComfy = params.engine === 'comfyui' || (!params.engine && (active?.provider?.kind === 'comfyui' || active?.workflow));
+      const useH3Prompt = !useTela && (isH3ComfyWorkflow(active?.workflow) || (!useComfy && active?.provider?.kind === 'h3'));
       // 注意：角色音色样本（voicePrompt 试听句）不能直接作为 --audio 音轨，
       // 否则 Tela 会把试听句当成整段配乐，导致本镜对白缺失/不全。
       // 本镜对白改为用该角色音色合成 TTS，再与原视频环境声混音。
@@ -511,7 +531,9 @@ async function execute(task, params) {
           const mode = modeForAttempt(attempt);
           const frames = await resolveAttemptFrames(mode);
           const generationPrompt = makeGenerationPrompt(mode, frames);
-          const fullPrompt = [refManifest, generationPrompt, soundscapeLine].filter(Boolean).join('\n');
+          const fullPrompt = useH3Prompt
+            ? [subjectManifest, generationPrompt].filter(Boolean).join('\n')
+            : [refManifest, generationPrompt, soundscapeLine].filter(Boolean).join('\n');
           // strict 首次保留完整尾帧 guide；重试时减半，降级模式完全关闭尾帧 guide。
           const guideFrames = mode === 'strict'
             ? Math.max(0, initialDecision.tailGuideFrames - (attempt >= 2 ? 17 : 0))
