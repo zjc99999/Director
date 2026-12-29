@@ -1,6 +1,7 @@
 import { all, get, run, parseJson, now, uid, pickFields, updateRow, insertRow, safeMediaPath } from './db.js';
 import { normalizeTopic, normalizeOutline, saveOutline, markStageDraft, updateProject, reconcileEpisodeCount, enrichProject } from './project-manager.js';
 import { mediaUrl, normalizeAudioPrompt } from './audio-normalize.js';
+import { getProjectContinuityConfig } from './continuity.js';
 
 export function listProjects() {
   return all('SELECT * FROM dm_projects ORDER BY updated_at DESC').map(p => {
@@ -496,6 +497,14 @@ export function applyProposal(proposalId, decision = 'applied') {
         }
         shotItems.forEach((s, i) => {
           const norm = normalizeShot(s, i, pid);
+          // Agent 生成分镜时，按项目「平滑过渡」预设为同集第 2 镜起默认开启「接上一镜」；
+          // 显式指定 linkPrev（含 false）或自由创作模式时尊重原值。
+          const autoLinkPrev = pid && norm.number > 1 && getProjectContinuityConfig(pid).autoLinkPrev !== false
+            && s.linkPrev === undefined && s.setup?.linkPrev === undefined && s.extra?.linkPrev === undefined;
+          if (autoLinkPrev) {
+            norm.linkPrev = true;
+            norm.setup = { ...(norm.setup || {}), linkPrev: true };
+          }
           norm.episode_id = resolveEpisodeId(pid, s, proposal.episode_id);
           if (!appendBoard) {
             const dup = get('SELECT id FROM dm_shots WHERE episode_id=? AND number=?', [norm.episode_id, norm.number]);

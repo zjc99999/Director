@@ -174,7 +174,7 @@ flowchart LR
 ## 11. 已知限制
 
 - 必须使用原桌面端初始化过的 SQLite 表结构；WebGUI 不负责建表/迁移。
-- 已有后端媒体核心自动化测试（`web-director/server/test/media.test.mjs`，覆盖转场计划、硬切/淡化合成时长、普通 ComfyUI 与 H3 直连首尾帧注入、BanZhang H3 `fl2va`/`chain` 注入、22 帧尾帧 guide clip、图片按尺寸设置画幅、相似度宽高比惩罚与 ref2va-only 跳过逻辑）、关键帧与平滑过渡单元测试（`keyframes.unit.test.mjs`、`continuity.unit.test.mjs`）以及 API/P2 集成测试（`api.integration.test.mjs`、`p2.integration.test.mjs`），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；`npm test` 可本地运行全部 30 项后端测试。尚无前端组件测试，真实生成类功能仍需与外部服务联调。
+- 已有后端媒体核心自动化测试（`web-director/server/test/media.test.mjs`，覆盖转场计划、硬切/淡化合成时长、普通 ComfyUI 与 H3 直连首尾帧注入、BanZhang H3 `fl2va`/`chain` 注入、22 帧尾帧 guide clip、图片按尺寸设置画幅、相似度宽高比惩罚与 ref2va-only 跳过逻辑）、关键帧与平滑过渡单元测试（`keyframes.unit.test.mjs`、`continuity.unit.test.mjs`、`continuity-agent.test.mjs`）以及 API/P2 集成测试（`api.integration.test.mjs`、`p2.integration.test.mjs`），并由 GitHub Actions（`.github/workflows/ci.yml`）在 push/PR 时执行测试与前端构建；`npm test` 可本地运行全部 34 项后端测试。尚无前端组件测试，真实生成类功能仍需与外部服务联调。
 - 首尾一致性使用降采样 RGB 像素 MAE 相似度（1 - MAE/255）乘宽高比惩罚，并加入片尾前约 0.6 秒的预检，不是人物身份识别或语义理解；对风格变化、转场特效或模型重绘较敏感，但能拦截竖版/多格图误用与「末帧硬切」。默认阈值 0.72 仅作起点，需按项目画风与视频模型实测调整；校验只在存在已就绪边界关键帧时运行，未开启「接上一镜」的镜头之间不做边界校验。
 - 本地模板引擎只产生规则化草稿；LLM 输出不稳时可能回退，长会话受历史窗口与上下文长度限制。
 - `server.py` 为零依赖原型，仅保留作阶段 1 参考，不是完整功能入口。

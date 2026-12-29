@@ -18,22 +18,22 @@ export const CONTINUITY_PRESETS = {
   smooth: {
     preset: 'smooth', seamMode: 'auto', threshold: 0.72, retries: 2,
     strictCompatibility: 0.60, tailGuideFrames: 0,
-    smoothnessCheck: true, autoDowngrade: true, autoTransition: true,
+    smoothnessCheck: true, autoDowngrade: true, autoTransition: true, autoLinkPrev: true,
   },
   strict: {
     preset: 'strict', seamMode: 'strict', threshold: 0.80, retries: 2,
     strictCompatibility: 0.60, tailGuideFrames: 22,
-    smoothnessCheck: true, autoDowngrade: true, autoTransition: true,
+    smoothnessCheck: true, autoDowngrade: true, autoTransition: true, autoLinkPrev: true,
   },
   free: {
     preset: 'free', seamMode: 'free', threshold: 0.60, retries: 1,
     strictCompatibility: 0, tailGuideFrames: 0,
-    smoothnessCheck: false, autoDowngrade: false, autoTransition: false,
+    smoothnessCheck: false, autoDowngrade: false, autoTransition: false, autoLinkPrev: false,
   },
   custom: {
     preset: 'custom', seamMode: 'auto', threshold: 0.72, retries: 2,
     strictCompatibility: 0.60, tailGuideFrames: 0,
-    smoothnessCheck: true, autoDowngrade: true, autoTransition: true,
+    smoothnessCheck: true, autoDowngrade: true, autoTransition: true, autoLinkPrev: true,
   },
 };
 
@@ -58,6 +58,7 @@ export function normalizeContinuityConfig(raw = {}) {
     smoothnessCheck: raw?.smoothnessCheck !== undefined ? Boolean(raw.smoothnessCheck) : base.smoothnessCheck,
     autoDowngrade: raw?.autoDowngrade !== undefined ? Boolean(raw.autoDowngrade) : base.autoDowngrade,
     autoTransition: raw?.autoTransition !== undefined ? Boolean(raw.autoTransition) : base.autoTransition,
+    autoLinkPrev: raw?.autoLinkPrev !== undefined ? Boolean(raw.autoLinkPrev) : base.autoLinkPrev,
   };
 }
 

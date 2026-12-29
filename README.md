@@ -144,13 +144,14 @@ cd web-director
 npm test                             # 等价于 npm --prefix server test，即 node --test test/*.test.mjs
 ```
 
-当前分为五组 `node:test` 用例（共 30 项）：
+当前分为六组 `node:test` 用例（共 34 项）：
 
 - **媒体核心**（`server/test/media.test.mjs`）：`transitionPlan`（转场解析与时长限制）、`ffmpegAssemble`（硬切与淡化混合合成，校验输出时长）、ComfyUI 视频首/尾帧上传与暴露参数注入、BanZhang H3 `CSGlideCastCS` 工作流自动切 `fl2va` 并写入 `h3_data.slots` 与 `chain` 身份（含仅 ref2va 权重时明确跳过）、H3 尾部用原生 `MiniMaxH3AddGuide` + `RepeatImageBatch` 把尾帧做成 22 帧 guide clip、按 `size/aspectRatio` 设置图片工作流画幅、相似度宽高比惩罚，以及 H3 直连视频首/尾帧 data URL 提交与成片下载。
 - **关键帧单元**（`server/test/keyframes.unit.test.mjs`）：`listBoundaries` 的分集隔离与多集排序、边界提示词哈希稳定性、边界帧只承接上一镜（开场只作场景/构图锚点、只写最后一拍收尾动作，不泄露下一镜角色或动作）、横向单幅尺寸校验、出镜前抽帧预检、阈值/重试次数规范化、`boundaryStatus` 与 `evaluateShotContinuity` 的 pass/fail/skipped/error 分支。
 - **API 集成**（`server/test/api.integration.test.mjs`）：在随机空闲端口启动真实 Fastify 服务，用 `server/test/fixtures/schema.sql` 在临时目录创建 SQLite 结构，覆盖健康检查、项目创建与参数校验、分镜保存（setup/extra 合并与设定历史）、首/尾帧抽取接口与媒体访问、成片导出接口（启用转场与硬切两条路径，校验 MP4 时长、导出记录与文件下载）以及配置读写隔离。
 - **P2 连续性集成**（`server/test/p2.integration.test.mjs`）：真实 Fastify + 临时 SQLite schema + 本地 mock 视频/ffmpeg，覆盖边界关键帧接口与 `keyframe_generate` 任务产出、`shot_video` 首尾边界关键帧注入与低相似度自动重试（每次重试使用新种子）、保留最佳候选、`continuity/recheck` 与 `continuity/accept` 人工确认，以及批量视频任务透传阈值/重试参数。
 - **平滑过渡单元**（`server/test/continuity.unit.test.mjs`）：预设与配置归一化、`decideSeamMode` 严格/链拍/自由与自动降级、`analyzeShotSmoothness` 镜头内孤立跳变与分屏检测、`combineContinuityCheck` 与平滑过渡提示词构造。
+- **Agent 衔接约束**（`server/test/continuity-agent.test.mjs`）：预设 `autoLinkPrev`、项目复制继承平滑过渡配置、Agent 本地分镜模板默认开启「接上一镜」与衔接描述，以及应用分镜提案时默认接上一镜（显式 false 与「自由创作」模式保持原值）。
 
 测试使用临时工作区、临时配置（`DIRECTOR_CONFIG_PATH`）与本地 mock HTTP 服务，不读写真实工作区、不调用外部模型；其中合成、抽帧与导出用例需要 PATH 中或测试环境变量 `DIRECTOR_FFMPEG_BIN` 指定的 ffmpeg（含 libx264/AAC）可用。仓库已配置 GitHub Actions（`.github/workflows/ci.yml`），在 push/PR 时于 Ubuntu + Node 22 上执行后端测试与前端构建。
 
